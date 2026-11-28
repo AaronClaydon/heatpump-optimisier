@@ -15,6 +15,7 @@ from .coordinator import (
     update_observation,
 )
 from .settings import now_utc, save_json, validate
+from .snapshots import SnapshotStore
 
 LOG = logging.getLogger(__name__)
 
@@ -34,6 +35,11 @@ class Runtime:
         if disarmed:
             saved_settings = saved_settings | {"mode": "shadow"}
         self.settings = validate(saved_settings, automatic=self.automatic)
+        self.sensor_history = SnapshotStore(self.directory / "sensor-history.sqlite3")
+        self.snapshot_summary = self.sensor_history.summary(
+            now_utc(), self.settings.get("snapshot_days", 7)
+        )
+        self.last_snapshot = parsed_time(self.snapshot_summary["latest"])
         self.model = self.read("model", {})
         if self.model.get("signature") != self.signature(self.settings):
             self.model = {}
@@ -71,9 +77,24 @@ class Runtime:
     def signature(settings):
         inputs = settings["inputs"]
         zones = [
-            {key: zone.get(key) for key in ("name", "kind", "climate", "demand", "kw",
-                                          "thermostat_temperature_sensor", "thermostat_max_age_minutes")}
-            | {"rooms": [(room["sensor"], room.get("max_age_minutes")) for room in zone["rooms"]]}
+            {
+                key: zone.get(key)
+                for key in (
+                    "name",
+                    "kind",
+                    "climate",
+                    "demand",
+                    "kw",
+                    "thermostat_temperature_sensor",
+                    "thermostat_max_age_minutes",
+                )
+            }
+            | {
+                "rooms": [
+                    (room["sensor"], room.get("max_age_minutes"))
+                    for room in zone["rooms"]
+                ]
+            }
             for zone in settings["zones"]
         ]
         return json.dumps(
@@ -81,6 +102,9 @@ class Runtime:
                 settings.get("step_minutes", 30),
                 settings.get("room_fresh_minutes", 20),
                 settings.get("stale_minutes", 180),
+                settings.get("history_days", 21),
+                settings.get("snapshot_days", 7),
+                settings.get("recorder_bootstrap", True),
                 zones,
                 relevant(settings),
                 {
@@ -139,6 +163,7 @@ class Runtime:
                 "entities": self.catalogue,
                 "energy_history": self.ledger,
                 "room_history": self.room_history,
+                "sensor_history": self.snapshot_summary,
                 "automatic_available": self.automatic,
                 "demo": getattr(self.client, "demo", False),
             }
@@ -205,7 +230,7 @@ class Runtime:
                     "explanation": "Optimisation is suspended.",
                 }
             return
-        measure_minutes = settings.get("measure_minutes", 5)
+        measure_minutes = min(settings.get("measure_minutes", 5), 5)
         plan_due = self.last_plan is None or now - self.last_plan >= timedelta(
             minutes=settings.get("plan_minutes", 60)
         )
@@ -218,6 +243,19 @@ class Runtime:
             return
         self.last_measurement = now
         states = self.client.states()
+        now = now_utc()
+        self.last_measurement = now
+        entities = relevant(settings)
+        snapshot_days = settings.get("snapshot_days", 7)
+        if self.last_snapshot is None or now - self.last_snapshot >= timedelta(
+            minutes=measure_minutes
+        ):
+            summary = self.sensor_history.record(
+                now, states, entities, days=snapshot_days
+            )
+            self.last_snapshot = now
+            with self.lock:
+                self.snapshot_summary = summary
         catalogue = sorted(
             entity
             for entity in states
@@ -244,9 +282,34 @@ class Runtime:
         trained = False
         if retrain or (train_due and model_due):
             self.training_attempt = now
-            start = now - timedelta(days=settings.get("history_days", 21))
-            history = self.training_history(relevant(settings), start, now)
-            candidate = fit_history(history, start, now, settings)
+            start = now - timedelta(
+                days=min(settings.get("history_days", 21), snapshot_days)
+            )
+            local = self.sensor_history.load(start, now)
+            history = {}
+            recorder_end = local[0][0] if local else now
+            if settings.get(
+                "recorder_bootstrap", True
+            ) and recorder_end - start > timedelta(minutes=10):
+                try:
+                    history = self.training_history(entities, start, recorder_end)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    LOG.warning(
+                        "Recorder bootstrap unavailable, training from local snapshots: %s",
+                        exc,
+                    )
+            candidate = fit_history(
+                history, start, now, settings, local_snapshots=local
+            )
+            candidate["history_source"] = (
+                "Local snapshots and Recorder bootstrap"
+                if local and any(history.values())
+                else "Local snapshots"
+                if local
+                else "Recorder"
+                if any(history.values())
+                else "No history"
+            )
             # A degraded retraining result must immediately remove any previous readiness claim.
             model = candidate | {"signature": self.signature(settings)}
             trained = True

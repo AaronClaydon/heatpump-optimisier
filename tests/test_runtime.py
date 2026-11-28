@@ -82,13 +82,23 @@ def test_dashboard_http_and_configuration(tmp_path, simulated):
     assert issue(handler, "GET", "/api/status")[0] == 200
 
 
-def test_stale_room_and_missing_tariff_fail_closed(simulated):
+def test_stale_room_degrades_and_missing_zone_or_tariff_fail_closed(simulated):
     states = simulated.states()
     now = simulated.anchor
     settings = demo_settings()
     states["sensor.lounge"]["last_reported"] = (now - timedelta(hours=10)).isoformat()
     output = make_plan(simulated, states, settings, {}, {}, now)
-    assert output["status"] == "data_unavailable"
+    assert output["status"] == "learning"
+    assert output["rooms"][0][0]["source"] == "unavailable"
+    assert output["thermostats"][0]["current"] is not None
+    old = (now - timedelta(hours=10)).isoformat()
+    states["sensor.living"]["last_reported"] = old
+    states["climate.down"]["last_reported"] = old
+    assert (
+        make_plan(simulated, states, settings, {}, {}, now)["status"]
+        == "data_unavailable"
+    )
+    states["climate.down"]["last_reported"] = now.isoformat()
     states["sensor.lounge"]["last_reported"] = now.isoformat()
     settings["inputs"].pop("price_entity")
     states.pop("event.tariff")

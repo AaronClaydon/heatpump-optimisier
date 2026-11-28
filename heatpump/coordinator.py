@@ -18,7 +18,7 @@ from .dhw import (
     read_cylinder,
     reserve_observed_cycle,
 )
-from .model import ZoneModel, fit
+from .model import ZoneModel, fit, training_split
 from .mpc import plan
 from .providers import energy, forecast_grid, tariffs, timestamp
 from .settings import clock, room_limits, sensor_temperature
@@ -71,6 +71,7 @@ def relevant(settings):
         "return",
         "flow",
         "compressor",
+        "compressor_frequency",
         "mode",
         "defrost",
         "measured_power",
@@ -80,7 +81,13 @@ def relevant(settings):
     )
     entities = {settings.get("inputs", {}).get(k) for k in keys}
     for zone in settings["zones"]:
-        entities.update((zone.get("demand"), zone.get("climate"), zone.get("thermostat_temperature_sensor")))
+        entities.update(
+            (
+                zone.get("demand"),
+                zone.get("climate"),
+                zone.get("thermostat_temperature_sensor"),
+            )
+        )
         entities.update(room["sensor"] for room in zone["rooms"])
     if (dhw := settings.get("dhw", {})).get("enabled"):
         entities.update(
@@ -96,7 +103,7 @@ def relevant(settings):
     return sorted(entities - {None, ""})
 
 
-def aligned(history, starts, settings):
+def aligned(history, starts, settings, local_snapshots=()):
     max_age = timedelta(minutes=settings.get("stale_minutes", 180))
     inputs = settings["inputs"]
     stateful = {inputs.get("mode"), inputs.get("compressor"), inputs.get("defrost")}
@@ -105,10 +112,16 @@ def aligned(history, starts, settings):
     for zone in settings["zones"]:
         stateful.update((zone.get("climate"), zone.get("demand")))
         if entity := zone.get("thermostat_temperature_sensor"):
-            limits[entity] = timedelta(minutes=zone.get("thermostat_max_age_minutes", min(60, max_age.total_seconds() / 60)))
+            limits[entity] = timedelta(
+                minutes=zone.get(
+                    "thermostat_max_age_minutes", min(60, max_age.total_seconds() / 60)
+                )
+            )
         for room in zone["rooms"]:
             entities_age = timedelta(minutes=room_age_limit(room, settings))
-            limits[room["sensor"]] = max(entities_age, limits.get(room["sensor"], timedelta()))
+            limits[room["sensor"]] = max(
+                entities_age, limits.get(room["sensor"], timedelta())
+            )
     pairs = {}
     for entity, states in history.items():
         events = [(state_time(state), state) for state in states]
@@ -117,14 +130,24 @@ def aligned(history, starts, settings):
             key=lambda event: event[0],
         )
         pairs[entity] = ([event[0] for event in events], [event[1] for event in events])
+    local_times = [at for at, _ in local_snapshots]
     for at in starts:
+        local_index = bisect_right(local_times, at) - 1
+        if local_index >= 0:
+            # A polling outage is missing data. Older Recorder values cannot
+            # be carried through the local collection period.
+            captured, snapshot = local_snapshots[local_index]
+            yield (snapshot if at - captured < timedelta(minutes=10) else {}), True
+            continue
         snapshot = {}
         for entity, (times, states) in pairs.items():
             index = bisect_right(times, at) - 1
-            limit = timedelta(days=1) if entity in stateful else limits.get(entity, max_age)
+            limit = (
+                timedelta(days=1) if entity in stateful else limits.get(entity, max_age)
+            )
             if index >= 0 and at - times[index] <= limit:
                 snapshot[entity] = states[index]
-        yield snapshot
+        yield snapshot, False
 
 
 def sun_reading(states, settings):
@@ -140,7 +163,7 @@ def sun_reading(states, settings):
         return 0.0
 
 
-def fit_history(history, start, now, settings):
+def fit_history(history, start, now, settings, *, local_snapshots=()):
     minutes = settings.get("step_minutes", 30)
     step = timedelta(minutes=minutes)
     substeps = minutes // 5
@@ -149,28 +172,37 @@ def fit_history(history, start, now, settings):
     config = settings["inputs"]
     intervals = int((now - start) / step)
     measurements = aligned(
-        history, (start + k * sample for k in range(intervals * substeps + 1)), settings
+        history,
+        (start + k * sample for k in range(intervals * substeps + 1)),
+        settings,
+        local_snapshots,
     )
     rows = []
     tank_rows = []
     tank = settings.get("dhw", {})
     single_zone_power = [[] for _ in zones]
     offset_samples = {}
-    holdout = max(24 * 60 // minutes, (intervals + 1) // 5)
-    for index, snapshot in enumerate(measurements):
+    all_pairs = []
+    for index, (snapshot, locally_sampled) in enumerate(measurements):
         at = start + index * sample
-        temperatures, room_readings, _, _ = zone_temperatures(snapshot, settings, at, live=False)
-        if index // substeps < intervals - holdout:
-            for zone_rooms in room_readings:
-                for room in zone_rooms:
-                    if pair := room["pair"]:
-                        offset_samples.setdefault(room["sensor"], {}).setdefault(pair["at"], pair["offset"])
+        temperatures, room_readings, _, _ = zone_temperatures(
+            snapshot, settings, at, live=locally_sampled
+        )
+        all_pairs.append(
+            [
+                (room["sensor"], room["pair"])
+                for zone_rooms in room_readings
+                for room in zone_rooms
+                if room["pair"]
+            ]
+        )
+        if locally_sampled:
+            snapshot = fresh_states(snapshot, settings, at)
         outdoor = sensor_temperature(snapshot.get(config.get("outdoor")))
         readings = energy(snapshot, config)
         demands = [demand(snapshot, zone) for zone in zones]
         thermal = readings.get("thermal_kw")
         mode = readings.get("mode")
-        active = [i for i, value in enumerate(demands) if value]
         if thermal is not None and thermal > 1.5 * settings.get("plant_kw", 5):
             thermal = None
         if tank.get("enabled"):
@@ -196,15 +228,6 @@ def fit_history(history, start, now, settings):
                 )
             )
             mode = tank_mode
-        if (
-            index // substeps < intervals - holdout
-            and mode == "space"
-            and None not in demands
-            and len(active) == 1
-            and thermal is not None
-            and thermal > 0.15
-        ):
-            single_zone_power[active[0]].append(thermal)
         rows.append(
             (
                 temperatures,
@@ -215,6 +238,35 @@ def fit_history(history, start, now, settings):
                 sun_reading(snapshot, settings),
             )
         )
+
+    # Fit the available period rather than treating days before collection began
+    # as missing samples. Keep outages inside the observed period as gaps.
+    first = next(
+        (
+            i
+            for i in range(0, len(rows), substeps)
+            if None not in rows[i][0] and rows[i][1] is not None
+        ),
+        len(rows) - 1,
+    )
+    rows = rows[first:]
+    tank_rows = tank_rows[first:]
+    fit_start = start + first * sample
+    split = training_split(len(rows[::substeps]), minutes)
+    for index, (_, _, demands, mode, thermal, _) in enumerate(
+        rows[: max(0, split - 1) * substeps]
+    ):
+        for entity, pair in all_pairs[first + index]:
+            offset_samples.setdefault(entity, {}).setdefault(pair["at"], pair["offset"])
+        active = [i for i, value in enumerate(demands) if value]
+        if (
+            mode == "space"
+            and None not in demands
+            and len(active) == 1
+            and thermal is not None
+            and thermal > 0.15
+        ):
+            single_zone_power[active[0]].append(thermal)
 
     shares = [
         median(power) if len(power) >= 6 else zone.get("kw", 3)
@@ -272,9 +324,11 @@ def fit_history(history, start, now, settings):
             for power in single_zone_power
         ],
         "samples": len(temps),
+        "history_start": fit_start.isoformat(),
         "room_offsets": {
             entity: median(samples.values())
-            for entity, samples in offset_samples.items() if len(samples) >= 6
+            for entity, samples in offset_samples.items()
+            if len(samples) >= 6
         },
     }
     if tank.get("enabled"):
@@ -367,11 +421,19 @@ def make_plan(client, states, settings, trained, observed, now):
     config = settings["inputs"]
     live = fresh_states(states, settings, now)
     temperatures, room_readings, thermostats, _ = zone_temperatures(
-        states, settings, now, learned=trained.get("room_offsets"),
+        states,
+        settings,
+        now,
+        learned=trained.get("room_offsets"),
         anchors=observed.get("temperature_anchors"),
     )
-    rooms = [[{key: value for key, value in reading.items() if key != "pair"}
-              for reading in zone_rooms] for zone_rooms in room_readings]
+    rooms = [
+        [
+            {key: value for key, value in reading.items() if key != "pair"}
+            for reading in zone_rooms
+        ]
+        for zone_rooms in room_readings
+    ]
     weather = states.get(config.get("weather"), {})
     outdoor_now = sensor_temperature(live.get(config.get("outdoor")))
     if outdoor_now is None and config.get("weather") in live:
@@ -434,9 +496,7 @@ def make_plan(client, states, settings, trained, observed, now):
         min(6.0, max(1.0, fallback_cop + slope * (value - base_outdoor)))
         for value in outdoor
     ]
-    lower, upper, absolute, weights = comfort_grid(
-        zones, rooms, ends, settings, live
-    )
+    lower, upper, absolute, weights = comfort_grid(zones, rooms, ends, settings, live)
     result |= {
         "rooms": rooms,
         "times": [at.isoformat() for at in ends],
@@ -571,8 +631,12 @@ def make_plan(client, states, settings, trained, observed, now):
     if not trained["ready"]:
         explanation = solution.get("explanation") or ""
         solution["explanation"] = f"Low-confidence model. {explanation}"
-    if any(room["source"] == "unavailable" for zone_rooms in rooms for room in zone_rooms):
-        solution["explanation"] += " The zone estimate is used for comfort planning where a room has no reliable reading."
+    if any(
+        room["source"] == "unavailable" for zone_rooms in rooms for room in zone_rooms
+    ):
+        solution["explanation"] += (
+            " The zone estimate is used for comfort planning where a room has no reliable reading."
+        )
     return result | solution | {"seconds": round(monotonic() - began, 3)}
 
 
@@ -624,10 +688,15 @@ def update_observation(states, settings, trained, previous, now):
         "storage": [] if not trained else trained["storage"],
     }
     _, room_readings, _, result["temperature_anchors"] = zone_temperatures(
-        states, settings, now, anchors=previous.get("temperature_anchors"),
+        states,
+        settings,
+        now,
+        anchors=previous.get("temperature_anchors"),
     )
     result["room_measurements"] = {
-        room["sensor"]: room["measured"] for zone_rooms in room_readings for room in zone_rooms
+        room["sensor"]: room["measured"]
+        for zone_rooms in room_readings
+        for room in zone_rooms
     }
     if tank.get("enabled"):
         cylinder = read_cylinder(live, states, tank, readings["mode"])

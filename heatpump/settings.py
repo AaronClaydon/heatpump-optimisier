@@ -59,6 +59,9 @@ def validate(settings, *, automatic=False):
     bounded(settings, "measure_minutes", 1, 60, 5)
     bounded(settings, "train_hours", 1, 168, 24)
     bounded(settings, "history_days", 1, 60, 21)
+    bounded(settings, "snapshot_days", 1, 60, 7)
+    if not isinstance(settings.get("recorder_bootstrap", True), bool):
+        raise ValueError("recorder_bootstrap must be true or false")
     bounded(settings, "stale_minutes", 5, 720, 180)
     bounded(settings, "room_fresh_minutes", 1, 180, 20)
     bounded(settings, "horizon_hours", 3, 48, 24)
@@ -112,10 +115,15 @@ def validate(settings, *, automatic=False):
         bounded(zone, "thermostat_max_age_minutes", 5, 720, 60)
         thermostat_sensor = zone.get("thermostat_temperature_sensor")
         if thermostat_sensor is not None and (
-            not isinstance(thermostat_sensor, str) or not thermostat_sensor.startswith("sensor.")
-            or any(room["sensor"] == thermostat_sensor for room in zone.get("rooms", []))
+            not isinstance(thermostat_sensor, str)
+            or not thermostat_sensor.startswith("sensor.")
+            or any(
+                room["sensor"] == thermostat_sensor for room in zone.get("rooms", [])
+            )
         ):
-            raise ValueError("Select a distinct sensor for the thermostat's measured temperature")
+            raise ValueError(
+                "Select a distinct sensor for the thermostat's measured temperature"
+            )
         if not zone.get("rooms"):
             raise ValueError("Each zone needs at least one room")
         if mode == "automatic":

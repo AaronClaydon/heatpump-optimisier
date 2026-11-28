@@ -197,6 +197,9 @@ class ZoneSensor(OptimiserSensor):
         action = next((item for item in actions if item["zone"] == self._zone_name), {})
         return {
             "zone": self._zone_name,
+            "thermostat_temperature": (
+                (status.get("thermostats") or [{}] * (index + 1))[index].get("current")
+            ),
             **future,
             "predicted_minimum": min(forecast) if forecast else None,
             "planned_start": action.get("start"),
@@ -205,6 +208,9 @@ class ZoneSensor(OptimiserSensor):
                 {
                     "name": room.get("name"),
                     "current": room.get("current"),
+                    "measured": room.get("measured"),
+                    "source": room.get("source"),
+                    "age_minutes": room.get("age_minutes"),
                     "target": room.get("target"),
                 }
                 for room in details

@@ -186,9 +186,10 @@ function renderStatus() {
       const rooms = status.rooms[index];
       const values = status.temperature.map((row) => row[index]);
       const history = (snapshot.room_history || []).filter((row) => row.at < status.generated_at);
-      const series = rooms.map((room) => ({name: room.name,
+      const series = rooms.map((room) => ({
+        name: room.name + (room.source === "thermostat_estimate" ? " (estimated)" : ""),
         values: [...history.map((row) => row.rooms[room.sensor]), room.current,
-          ...values.map((v) => v + room.offset)]}));
+          ...values.map((v) => Number.isFinite(room.offset) ? v + room.offset : null)]}));
       const times = [...history.map((row) => row.at), status.generated_at, ...status.times];
       graph(zone + " room temperatures", times, series, "°C");
       graph(zone + " heating demand", status.time_start, [
@@ -199,12 +200,34 @@ function renderStatus() {
   }
   const diagnostics = $("#diagnostics");
   diagnostics.replaceChildren();
+  const sensorHistory = snapshot.sensor_history;
+  const temperatureSources = (status.zones || []).flatMap((zone, index) => {
+    const thermostat = status.thermostats?.[index];
+    const age = (minutes) => Number.isFinite(minutes) ? ` · ${Math.round(minutes)} min old` : "";
+    return [
+      [zone + " zone estimate", format(status.current?.[index], " °C", 1)],
+      [zone + " thermostat reading", format(thermostat?.current, " °C", 1) + age(thermostat?.age_minutes)],
+      ...(status.rooms?.[index] || []).map((room) => {
+        const measured = "measured" in room ? room.measured : room.current;
+        const value = format(measured, " °C", 1) + age(room.age_minutes);
+        const detail = room.source === "thermostat_estimate"
+          ? ` · used ${format(room.current, " °C", 1)} from thermostat estimate`
+          : room.source === "delayed" ? " · lower weight" : "";
+        return [room.name, value + detail];
+      }),
+    ];
+  });
   for (const [label, value] of [
     ["Plan status", status.status],
     ["Thermostat control", status.control?.reason || "Dry run"],
     ["Model", status.model?.ready ? "Validated on held-out history" : "Learning or low confidence"],
     ["Training completed", status.model?.trained_at],
+    ["Training history", status.model?.history_source],
     ["History samples", status.model?.samples],
+    ["Training temperature coverage", format(
+      Number.isFinite(status.model?.metrics?.coverage) ? status.model.metrics.coverage * 100 : null, "%", 0)],
+    ["Local sensor snapshots", sensorHistory ? `${sensorHistory.count} retained over the last ${sensorHistory.retention_days} days` : null],
+    ["Last local snapshot", sensorHistory?.latest ? timeLabel(sensorHistory.latest) : null],
     ["Tariff", status.tariff_source],
     ["Weather", status.weather_source],
     ["Electrical provenance", energy.provenance],
@@ -217,6 +240,7 @@ function renderStatus() {
     ["Logged tariff shares", Object.entries(daily?.tariff_kwh || {}).map(([name, value]) =>
       name + " " + format(100 * value / sum(daily.tariff_kwh), "%", 0)).join(", ") || null],
     ["Optimisation time", format(status.seconds, " s")],
+    ...temperatureSources,
   ]) {
     element("dt", label, diagnostics); element("dd", value ?? "Unavailable", diagnostics);
   }

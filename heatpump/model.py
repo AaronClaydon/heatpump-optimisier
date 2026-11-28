@@ -76,6 +76,11 @@ def _bound_passive_coefficients(beta, zones):
     return beta
 
 
+def training_split(rows, step_minutes):
+    days_steps = max(1, 24 * 60 // step_minutes)
+    return min(max(2, rows - max(days_steps, rows // 5)), rows - 1)
+
+
 def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
     """Fit bounded models; rows are chronological interval starts.
 
@@ -92,9 +97,7 @@ def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
     if len(kinds) != zones or step_minutes <= 0:
         raise ValueError("one emitter kind per zone and positive step_minutes required")
     # Hold out the final 20% (at least one day when data allows) in time order.
-    horizon = max(1, int(round(24 * 60 / step_minutes)))
-    split = max(2, rows - max(horizon, rows // 5))
-    split = min(split, rows - 1)
+    split = training_split(rows, step_minutes)
     models, storage = [], []
     per_zone = []
     dt_scale = step_minutes / 30.0
@@ -210,7 +213,7 @@ def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
         forecasts = {}
         for label, length in forecast_steps.items():
             entries = []
-            for origin in range(split - 1, rows - length):
+            for origin in range(max(0, split - 1), rows - length):
                 if not np.isfinite(t[origin]).all():
                     continue
                 pred = t[origin].copy()

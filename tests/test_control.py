@@ -274,3 +274,12 @@ def test_protected_cylinder_window_preserves_owned_thermostat_during_stale_plan(
     assert "existing cylinder programme" in result["reason"]
     assert client.writes == []
     assert "climate.room" in journal["owned"]
+
+
+def test_thermostat_temperature_does_not_replace_expired_room_for_dispatch():
+    client, settings, status, observed = setup()
+    client.current["sensor.room"]["last_reported"] = "2026-11-28T11:30:00+00:00"
+    result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
+    assert result["mode"] == "inhibited"
+    assert "room sensor is missing, invalid, or stale" in result["reason"]
+    assert client.writes == []

@@ -189,7 +189,9 @@ def _fresh_inputs(settings, now, states):
         if climate is None:
             return f"{zone.get('name')}: climate state is missing or stale"
         for room in zone.get("rooms", []):
-            sensor = _fresh(states, room.get("sensor"), now, room_age_limit(room, settings))
+            sensor = _fresh(
+                states, room.get("sensor"), now, room_age_limit(room, settings)
+            )
             temperature = sensor_temperature(sensor)
             if temperature is None:
                 return f"{zone.get('name')}: room sensor is missing, invalid, or stale"

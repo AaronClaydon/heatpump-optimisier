@@ -144,7 +144,7 @@ def learn_cylinder(samples, config, timezone, plant_kw):
     plausible = [value for value in runs if 0.035 <= value <= 1.2]
     if "volume_litres" not in config and len(plausible) >= 4:
         capacity = median(plausible)
-        capacity_source = "effective capacity from Recorder recovery periods"
+        capacity_source = "effective capacity from observed recovery periods"
 
     tz = ZoneInfo(timezone)
     losses = []
@@ -167,7 +167,7 @@ def learn_cylinder(samples, config, timezone, plant_kw):
     loss_source = (
         "configured"
         if "loss_per_hour" in config
-        else ("Recorder cooling periods" if len(losses) >= 12 else "default")
+        else ("observed cooling periods" if len(losses) >= 12 else "default")
     )
 
     hourly = {}
@@ -343,11 +343,11 @@ def prepare_cylinder(
         "demand_source": (
             "configured draws"
             if "draws" in config
-            else "Recorder tank-temperature drops"
+            else "historical tank-temperature drops"
             if hourly
             else "insufficient draw history"
         ),
-        "cop_source": "independent Recorder estimates"
+        "cop_source": "independent historical estimates"
         if trained.get("reference_cop")
         else "outdoor-adjusted COP assumption",
         "draw_kwh": model["draw_kwh"],

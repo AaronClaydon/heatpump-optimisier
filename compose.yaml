@@ -14,8 +14,6 @@ services:
     restart: unless-stopped
     volumes:
       - ./settings.local.json:/config/settings.json:ro
-      - optimiser-data:/data
+      - ./data:/data
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
-volumes:
-  optimiser-data:
