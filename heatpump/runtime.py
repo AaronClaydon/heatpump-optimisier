@@ -1,0 +1,365 @@
+"""Serial scheduling and restart-safe local persistence."""
+
+import json
+import logging
+from datetime import timedelta
+from pathlib import Path
+from threading import Event, Lock, Thread
+
+from .coordinator import (
+    fit_history,
+    make_plan,
+    parsed_time,
+    relevant,
+    state_time,
+    update_observation,
+)
+from .settings import now_utc, save_json, validate
+
+LOG = logging.getLogger(__name__)
+
+
+class Runtime:
+    def __init__(self, directory, client, initial, *, automatic=False):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.client = client
+        self.automatic = automatic and not getattr(client, "demo", False)
+        self.lock = Lock()
+        self.wakeup = Event()
+        self.stopping = Event()
+        self.worker = Thread(target=self.run, daemon=True)
+        saved_settings = self.read("settings", initial)
+        disarmed = saved_settings.get("mode") == "automatic" and not self.automatic
+        if disarmed:
+            saved_settings = saved_settings | {"mode": "shadow"}
+        self.settings = validate(saved_settings, automatic=self.automatic)
+        self.model = self.read("model", {})
+        if self.model.get("signature") != self.signature(self.settings):
+            self.model = {}
+        self.status = {} if disarmed else self.read("plan", {})
+        self.observed = {}
+        self.ledger = self.read("energy", {})
+        self.journal = self.read("control", {})
+        self.catalogue = []
+        self.room_history = []
+        self.last_plan = None
+        self.last_measurement = None
+        self.training_attempt = None
+        self.force = True
+        self.train_requested = False
+        self.revision = 0
+        self.history_cache = {}
+        self.history_end = None
+        self.history_entities = []
+
+    def read(self, name, default):
+        path = self.directory / f"{name}.json"
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return default
+
+    def write(self, name, value):
+        save_json(self.directory / f"{name}.json", value)
+
+    def save_control(self, journal):
+        self.write("control", journal)
+        self.journal = journal
+
+    @staticmethod
+    def signature(settings):
+        inputs = settings["inputs"]
+        zones = [
+            {key: zone.get(key) for key in ("name", "kind", "climate", "demand", "kw",
+                                          "thermostat_temperature_sensor", "thermostat_max_age_minutes")}
+            | {"rooms": [(room["sensor"], room.get("max_age_minutes")) for room in zone["rooms"]]}
+            for zone in settings["zones"]
+        ]
+        return json.dumps(
+            [
+                settings.get("step_minutes", 30),
+                settings.get("room_fresh_minutes", 20),
+                settings.get("stale_minutes", 180),
+                zones,
+                relevant(settings),
+                {
+                    key: inputs.get(key)
+                    for key in ("fluid_coefficient", "fixed_flow", "solar_scale")
+                },
+                *(
+                    [
+                        {
+                            key: settings["dhw"].get(key)
+                            for key in (
+                                "ambient_c",
+                                "loss_per_hour",
+                                "volume_litres",
+                            )
+                        }
+                    ]
+                    if settings.get("dhw", {}).get("enabled")
+                    else []
+                ),
+            ],
+            sort_keys=True,
+        )
+
+    def configure(self, settings):
+        settings = validate(settings, automatic=self.automatic)
+        with self.lock:
+            self.write("settings", settings)
+            if self.signature(settings) != self.signature(self.settings):
+                self.model = {}
+                self.observed = {}
+                self.training_attempt = None
+                self.room_history = []
+            self.settings = settings
+            self.revision += 1
+            self.force = True
+        self.wakeup.set()
+
+    def trigger(self, action):
+        with self.lock:
+            if action == "reset":
+                self.revision += 1
+                self.model = {}
+                self.observed = {}
+                self.write("model", {})
+            if action in ("train", "reset"):
+                self.train_requested = True
+            self.force = True
+        self.wakeup.set()
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "status": self.status,
+                "settings": self.settings,
+                "entities": self.catalogue,
+                "energy_history": self.ledger,
+                "room_history": self.room_history,
+                "automatic_available": self.automatic,
+                "demo": getattr(self.client, "demo", False),
+            }
+
+    def training_history(self, entities, start, end):
+        if (
+            entities != self.history_entities
+            or self.history_end is None
+            or self.history_end <= start
+            or (self.history_cache and self.history_start > start)
+        ):
+            self.history_cache = {entity: [] for entity in entities}
+            cursor = start
+        else:
+            cursor = self.history_end
+        updates = self.client.history(entities, cursor, end)
+        merged = {}
+        for entity in entities:
+            rows = self.history_cache.get(entity, []) + updates.get(entity, [])
+            unique = {}
+            for row in rows:
+                observed = state_time(row)
+                if observed is not None and start <= observed <= end:
+                    unique[observed] = row
+            merged[entity] = [unique[at] for at in sorted(unique)]
+        self.history_cache = merged
+        self.history_start, self.history_end, self.history_entities = (
+            start,
+            end,
+            entities,
+        )
+        return merged
+
+    def run(self):
+        while not self.stopping.is_set():
+            self.wakeup.clear()
+            try:
+                self.tick()
+            except Exception:
+                LOG.exception("Optimiser update failed")
+                with self.lock:
+                    self.status = {
+                        "status": "unavailable",
+                        "mode": self.settings.get("mode", "shadow"),
+                        "explanation": "The update failed. Check the container logs and Home Assistant connection.",
+                    }
+                    self.last_measurement = now_utc()
+            self.wakeup.wait(20)
+
+    def tick(self):
+        now = now_utc()
+        with self.lock:
+            settings, model, previous = self.settings, self.model, self.observed
+            revision = self.revision
+            force, self.force = self.force, False
+            retrain = self.train_requested
+            self.train_requested = False
+        mode = settings.get("mode", "shadow")
+        if mode in ("disabled", "override"):
+            with self.lock:
+                self.status = {
+                    "status": mode,
+                    "mode": mode,
+                    "explanation": "Optimisation is suspended.",
+                }
+            return
+        measure_minutes = settings.get("measure_minutes", 5)
+        plan_due = self.last_plan is None or now - self.last_plan >= timedelta(
+            minutes=settings.get("plan_minutes", 60)
+        )
+        if (
+            not force
+            and (not plan_due or mode == "learning")
+            and self.last_measurement
+            and now - self.last_measurement < timedelta(minutes=measure_minutes)
+        ):
+            return
+        self.last_measurement = now
+        states = self.client.states()
+        catalogue = sorted(
+            entity
+            for entity in states
+            if entity.split(".")[0]
+            in {
+                "sensor",
+                "binary_sensor",
+                "climate",
+                "weather",
+                "event",
+                "input_number",
+                "person",
+            }
+        )
+        train_due = (
+            self.training_attempt is None
+            or now - self.training_attempt
+            >= timedelta(hours=settings.get("train_hours", 24))
+        )
+        trained_at = parsed_time(model.get("trained_at"))
+        model_due = trained_at is None or now - trained_at >= timedelta(
+            hours=settings.get("train_hours", 24)
+        )
+        trained = False
+        if retrain or (train_due and model_due):
+            self.training_attempt = now
+            start = now - timedelta(days=settings.get("history_days", 21))
+            history = self.training_history(relevant(settings), start, now)
+            candidate = fit_history(history, start, now, settings)
+            # A degraded retraining result must immediately remove any previous readiness claim.
+            model = candidate | {"signature": self.signature(settings)}
+            trained = True
+        observation = update_observation(
+            states, settings, model, {} if trained else previous, now
+        )
+        status = None
+        if mode == "learning":
+            status = {
+                "status": "learning",
+                "mode": mode,
+                "model": model,
+                "energy": observation["energy"],
+                "explanation": "Collecting data and learning the property’s thermal response.",
+            }
+        elif force or trained or plan_due:
+            status = make_plan(self.client, states, settings, model, observation, now)
+        if status is not None:
+            status = status | {"energy": observation["energy"]}
+            if "dhw" in observation:
+                status["dhw"] = status.get("dhw", {}) | observation["dhw"]
+        with self.lock:
+            if revision != self.revision:
+                return
+            self.catalogue = catalogue
+            self.observed = observation
+            self.record_energy(previous, observation, settings)
+            series = observation["room_measurements"]
+            cutoff = (now - timedelta(hours=6)).isoformat()
+            self.room_history = [
+                row for row in self.room_history if row["at"] >= cutoff
+            ] + [{"at": now.isoformat(), "rooms": series}]
+            if status is None:
+                self.status = self.status | {"energy": observation["energy"]}
+                if "dhw" in observation:
+                    self.status["dhw"] = self.status.get("dhw", {}) | observation["dhw"]
+            if mode == "automatic":
+                from .control import dispatch
+
+                planning = status if status is not None else self.status
+                action = dispatch(
+                    self.client,
+                    settings,
+                    planning,
+                    observation,
+                    self.journal,
+                    now,
+                    self.save_control,
+                )
+                if status is not None:
+                    status = status | {"control": action}
+                elif planning.get("control") != action:
+                    self.status = planning | {"control": action}
+                    self.write("plan", self.status)
+            if trained:
+                self.model = model
+                self.write("model", model)
+            if status is not None:
+                self.status = status
+                self.write("plan", status)
+                self.last_plan = now
+
+    def record_energy(self, previous, current, settings):
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        readings = previous.get("energy", {})
+        start = parsed_time(previous.get("observed_at"))
+        end = parsed_time(current.get("observed_at"))
+        if (
+            start is None
+            or end is None
+            or not 0
+            < (end - start).total_seconds()
+            <= settings.get("measure_minutes", 5) * 120
+        ):
+            return
+        tz = ZoneInfo(settings.get("timezone", "Europe/London"))
+        cutoff = (end.astimezone(tz).date() - timedelta(days=369)).isoformat()
+        ledger = {key: value for key, value in self.ledger.items() if key >= cutoff}
+        mode = readings.get("mode", "unknown")
+        thermal = readings.get("thermal_kw")
+        electrical = readings.get("electrical_kw")
+        if thermal is None and electrical is None:
+            return
+        from datetime import datetime, time
+
+        while start < end:
+            day = start.astimezone(tz).date()
+            midnight = datetime.combine(day + timedelta(days=1), time(), tz).astimezone(
+                start.tzinfo
+            )
+            boundary = min(end, midnight)
+            hours = (boundary - start).total_seconds() / 3600
+            totals = ledger.setdefault(day.isoformat(), {})
+            mode_totals = totals.setdefault(mode, {})
+            if thermal is not None:
+                mode_totals["thermal_kwh"] = (
+                    mode_totals.get("thermal_kwh", 0.0) + thermal * hours
+                )
+            if electrical is not None:
+                electrical_kwh = electrical * hours
+                source = readings.get("provenance", "unknown")
+                energies = mode_totals.setdefault("electrical_kwh", {})
+                energies[source] = energies.get(source, 0.0) + electrical_kwh
+                band = readings.get("band", "other")
+                by_band = mode_totals.setdefault("tariff_kwh", {})
+                by_band[band] = by_band.get(band, 0.0) + electrical_kwh
+                if readings.get("price") is not None:
+                    cost = mode_totals.setdefault("cost", {})
+                    cost[source] = (
+                        cost.get(source, 0.0) + electrical_kwh * readings["price"]
+                    )
+            start = boundary
+        self.ledger = ledger
+        self.write("energy", ledger)

@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+data/
+demo-data/
+settings.local.json
+demo-dhw-data/

@@ -1,0 +1,664 @@
+"""Recorder alignment, model lifecycle, forecasts, and shadow plans."""
+
+from bisect import bisect_right
+from dataclasses import asdict
+from datetime import timedelta
+from math import ceil, isfinite
+from statistics import median
+from time import monotonic
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from .dhw import (
+    binary,
+    cylinder_temperature,
+    learn_cylinder,
+    prepare_cylinder,
+    read_cylinder,
+    reserve_observed_cycle,
+)
+from .model import ZoneModel, fit
+from .mpc import plan
+from .providers import energy, forecast_grid, tariffs, timestamp
+from .settings import clock, room_limits, sensor_temperature
+from .temperatures import room_age_limit, zone_temperatures
+
+
+def parsed_time(value):
+    try:
+        return timestamp(value)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def state_time(state, live=False):
+    if not state:
+        return None
+    if live:
+        return parsed_time(
+            state.get("last_reported")
+            or state.get("last_updated")
+            or state.get("last_changed")
+        )
+    return parsed_time(state.get("last_updated") or state.get("last_changed"))
+
+
+def fresh_states(states, settings, now):
+    stale = timedelta(minutes=settings.get("stale_minutes", 180))
+    return {
+        entity: state
+        for entity, state in states.items()
+        if (seen := state_time(state, live=True)) is not None
+        and -timedelta(minutes=5) <= now - seen <= stale
+    }
+
+
+def demand(states, zone):
+    if zone.get("demand"):
+        return {"on": True, "off": False}.get(
+            states.get(zone["demand"], {}).get("state")
+        )
+    state = states.get(zone.get("climate"), {})
+    action = state.get("attributes", {}).get("hvac_action")
+    return {"heating": True, "idle": False, "off": False}.get(action)
+
+
+def relevant(settings):
+    keys = (
+        "outdoor",
+        "feed",
+        "return",
+        "flow",
+        "compressor",
+        "mode",
+        "defrost",
+        "measured_power",
+        "reported_power",
+        "cop",
+        "solar_entity",
+    )
+    entities = {settings.get("inputs", {}).get(k) for k in keys}
+    for zone in settings["zones"]:
+        entities.update((zone.get("demand"), zone.get("climate"), zone.get("thermostat_temperature_sensor")))
+        entities.update(room["sensor"] for room in zone["rooms"])
+    if (dhw := settings.get("dhw", {})).get("enabled"):
+        entities.update(
+            dhw.get(key)
+            for key in (
+                "temperature_entity",
+                "hygiene_entity",
+                "setpoint_entity",
+                "restart_drop_entity",
+                "prohibit_entity",
+            )
+        )
+    return sorted(entities - {None, ""})
+
+
+def aligned(history, starts, settings):
+    max_age = timedelta(minutes=settings.get("stale_minutes", 180))
+    inputs = settings["inputs"]
+    stateful = {inputs.get("mode"), inputs.get("compressor"), inputs.get("defrost")}
+    stateful.add(settings.get("dhw", {}).get("hygiene_entity"))
+    limits = {}
+    for zone in settings["zones"]:
+        stateful.update((zone.get("climate"), zone.get("demand")))
+        if entity := zone.get("thermostat_temperature_sensor"):
+            limits[entity] = timedelta(minutes=zone.get("thermostat_max_age_minutes", min(60, max_age.total_seconds() / 60)))
+        for room in zone["rooms"]:
+            entities_age = timedelta(minutes=room_age_limit(room, settings))
+            limits[room["sensor"]] = max(entities_age, limits.get(room["sensor"], timedelta()))
+    pairs = {}
+    for entity, states in history.items():
+        events = [(state_time(state), state) for state in states]
+        events = sorted(
+            (event for event in events if event[0] is not None),
+            key=lambda event: event[0],
+        )
+        pairs[entity] = ([event[0] for event in events], [event[1] for event in events])
+    for at in starts:
+        snapshot = {}
+        for entity, (times, states) in pairs.items():
+            index = bisect_right(times, at) - 1
+            limit = timedelta(days=1) if entity in stateful else limits.get(entity, max_age)
+            if index >= 0 and at - times[index] <= limit:
+                snapshot[entity] = states[index]
+        yield snapshot
+
+
+def sun_reading(states, settings):
+    raw = states.get(settings["inputs"].get("solar_entity"), {}).get("state")
+    try:
+        value = float(raw)
+        return (
+            max(0.0, min(1.0, value / settings["inputs"].get("solar_scale", 1000)))
+            if isfinite(value)
+            else 0.0
+        )
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fit_history(history, start, now, settings):
+    minutes = settings.get("step_minutes", 30)
+    step = timedelta(minutes=minutes)
+    substeps = minutes // 5
+    sample = timedelta(minutes=5)
+    zones = settings["zones"]
+    config = settings["inputs"]
+    intervals = int((now - start) / step)
+    measurements = aligned(
+        history, (start + k * sample for k in range(intervals * substeps + 1)), settings
+    )
+    rows = []
+    tank_rows = []
+    tank = settings.get("dhw", {})
+    single_zone_power = [[] for _ in zones]
+    offset_samples = {}
+    holdout = max(24 * 60 // minutes, (intervals + 1) // 5)
+    for index, snapshot in enumerate(measurements):
+        at = start + index * sample
+        temperatures, room_readings, _, _ = zone_temperatures(snapshot, settings, at, live=False)
+        if index // substeps < intervals - holdout:
+            for zone_rooms in room_readings:
+                for room in zone_rooms:
+                    if pair := room["pair"]:
+                        offset_samples.setdefault(room["sensor"], {}).setdefault(pair["at"], pair["offset"])
+        outdoor = sensor_temperature(snapshot.get(config.get("outdoor")))
+        readings = energy(snapshot, config)
+        demands = [demand(snapshot, zone) for zone in zones]
+        thermal = readings.get("thermal_kw")
+        mode = readings.get("mode")
+        active = [i for i, value in enumerate(demands) if value]
+        if thermal is not None and thermal > 1.5 * settings.get("plant_kw", 5):
+            thermal = None
+        if tank.get("enabled"):
+            tank_temp = cylinder_temperature(
+                snapshot.get(tank.get("temperature_entity"))
+            )
+            tank_mode = (
+                "hygiene"
+                if binary(snapshot, tank.get("hygiene_entity")) is True
+                else mode
+            )
+            independent = readings.get("cop_provenance") in (
+                "calculated_from_measured_power",
+                "calculated_from_reported_power",
+            )
+            tank_rows.append(
+                (
+                    start + index * sample,
+                    tank_temp,
+                    tank_mode,
+                    thermal,
+                    readings.get("cop") if independent else None,
+                )
+            )
+            mode = tank_mode
+        if (
+            index // substeps < intervals - holdout
+            and mode == "space"
+            and None not in demands
+            and len(active) == 1
+            and thermal is not None
+            and thermal > 0.15
+        ):
+            single_zone_power[active[0]].append(thermal)
+        rows.append(
+            (
+                temperatures,
+                outdoor,
+                demands,
+                mode,
+                thermal,
+                sun_reading(snapshot, settings),
+            )
+        )
+
+    shares = [
+        median(power) if len(power) >= 6 else zone.get("kw", 3)
+        for power, zone in zip(single_zone_power, zones)
+    ]
+    heat = []
+    for _, _, demands, mode, thermal, _ in rows:
+        total = sum(share for share, active in zip(shares, demands) if active)
+        if mode in ("idle", "dhw", "hygiene"):
+            heat.append([0.0] * len(zones))
+        elif (
+            mode == "space"
+            and thermal is not None
+            and thermal >= 0
+            and None not in demands
+            and total > 0
+        ):
+            heat.append(
+                [
+                    thermal * share / total if active else 0.0
+                    for share, active in zip(shares, demands)
+                ]
+            )
+        else:
+            heat.append([np.nan] * len(zones))
+    temps = np.asarray([row[0] for row in rows[::substeps]], dtype=float)
+    outdoor = np.asarray([row[1] for row in rows[::substeps]], dtype=float)
+    solar = np.asarray([row[5] for row in rows[::substeps]], dtype=float)
+    aggregate = []
+    for index in range(0, len(heat) - 1, substeps):
+        readings = np.asarray(heat[index : index + substeps])
+        valid = readings[np.isfinite(readings).all(axis=1)]
+        aggregate.append(
+            np.mean(valid, axis=0)
+            if len(valid) >= ceil(0.8 * substeps)
+            else np.full(len(zones), np.nan)
+        )
+    aggregate.append(np.full(len(zones), np.nan))
+    fitted = fit(
+        temps,
+        outdoor,
+        np.asarray(aggregate),
+        solar,
+        [zone["kind"] for zone in zones],
+        minutes,
+    )
+    result = {
+        "models": [asdict(model) for model in fitted.models],
+        "storage": list(map(float, fitted.storage)),
+        "metrics": fitted.metrics,
+        "ready": bool(fitted.ready),
+        "trained_at": now.isoformat(),
+        "attribution": [
+            "solo-zone history" if len(power) >= 6 else "configured capacity"
+            for power in single_zone_power
+        ],
+        "samples": len(temps),
+        "room_offsets": {
+            entity: median(samples.values())
+            for entity, samples in offset_samples.items() if len(samples) >= 6
+        },
+    }
+    if tank.get("enabled"):
+        result["dhw"] = learn_cylinder(
+            tank_rows,
+            tank,
+            settings.get("timezone", "Europe/London"),
+            settings.get("plant_kw", 5),
+        )
+    return result
+
+
+def comfort_grid(zones, rooms, times, settings, states):
+    lower, upper, absolute, weights = [], [], [], []
+    timezone = settings.get("timezone", "Europe/London")
+    for at in times:
+        interval = [[], [], [], []]
+        for i, zone in enumerate(zones):
+            candidates = []
+            for room, desc in zip(zone["rooms"], rooms[i]):
+                occupancy = states.get(room.get("occupancy"), {}).get("state")
+                occupied = {
+                    "on": True,
+                    "off": False,
+                    "home": True,
+                    "not_home": False,
+                }.get(occupancy)
+                limits = room_limits(room, at, timezone, occupied)
+                candidates.append(
+                    [
+                        *(limit - (desc["offset"] or 0.0) for limit in limits),
+                        room.get("priority", 1.0),
+                    ]
+                )
+            interval[0].append(max(row[0] for row in candidates))
+            interval[1].append(min(row[1] for row in candidates))
+            interval[2].append(max(row[2] for row in candidates))
+            interval[3].append(max(row[3] for row in candidates))
+        for grid, values in zip((lower, upper, absolute, weights), interval):
+            grid.append(values)
+    return lower, upper, absolute, weights
+
+
+def annotate_dhw(solution, starts, ends, timezone):
+    tank = solution["dhw"]
+    if tank.get("status") != "planned":
+        return
+    temperatures = tank.get("predicted_temperature")
+    if not temperatures:
+        tank.update(
+            status="plan_unavailable",
+            reason="The joint room and cylinder solve did not return a plan.",
+        )
+        return
+    active = tank.get("active", [])
+    tz = ZoneInfo(timezone)
+    tank["next_run"] = None
+    if any(active):
+        first = active.index(True)
+        stop = next(
+            (index for index in range(first + 1, len(active)) if not active[index]),
+            len(active),
+        )
+        tank["next_run"] = {
+            "start": starts[first].isoformat(),
+            "stop": ends[stop - 1].isoformat(),
+            "temperature": temperatures[stop - 1],
+        }
+        tank["reason"] = (
+            f"Suggested cylinder heating {starts[first].astimezone(tz):%a %H:%M %Z} to "
+            f"{ends[stop - 1].astimezone(tz):%a %H:%M %Z}."
+        )
+    else:
+        tank["reason"] = (
+            "No discretionary cylinder heating is scheduled in this horizon."
+        )
+    if tank.get("reserve_degree_hours", 0) > 0.01:
+        tank["reason"] += (
+            f" Predicted cylinder reserve shortfall {tank['reserve_degree_hours']:.1f} °C·h."
+        )
+    if tank.get("unmet_draw_kwh", 0) > 0.01:
+        tank["reason"] += (
+            f" Modelled unmet hot-water draw {tank['unmet_draw_kwh']:.1f} kWh."
+        )
+
+
+def make_plan(client, states, settings, trained, observed, now):
+    began = monotonic()
+    zones = settings["zones"]
+    config = settings["inputs"]
+    live = fresh_states(states, settings, now)
+    temperatures, room_readings, thermostats, _ = zone_temperatures(
+        states, settings, now, learned=trained.get("room_offsets"),
+        anchors=observed.get("temperature_anchors"),
+    )
+    rooms = [[{key: value for key, value in reading.items() if key != "pair"}
+              for reading in zone_rooms] for zone_rooms in room_readings]
+    weather = states.get(config.get("weather"), {})
+    outdoor_now = sensor_temperature(live.get(config.get("outdoor")))
+    if outdoor_now is None and config.get("weather") in live:
+        attributes = weather.get("attributes", {})
+        outdoor_now = sensor_temperature(
+            {
+                "state": attributes.get("temperature"),
+                "attributes": {
+                    "unit_of_measurement": attributes.get("temperature_unit")
+                },
+            }
+        )
+    result = {
+        "generated_at": now.isoformat(),
+        "mode": settings.get("mode", "shadow"),
+        "zones": [zone["name"] for zone in zones],
+        "current": temperatures,
+        "thermostats": thermostats,
+        "rooms": rooms,
+        "energy": energy(live, config),
+        "model": trained,
+    }
+    tank = settings.get("dhw", {})
+    if tank.get("enabled"):
+        result["dhw"] = read_cylinder(live, states, tank, result["energy"]["mode"])
+    if None in temperatures or outdoor_now is None:
+        return result | {
+            "status": "data_unavailable",
+            "explanation": "A zone has no usable temperature readings, or outdoor temperature is unavailable.",
+        }
+    rows = []
+    if config.get("weather"):
+        try:
+            rows = client.forecast(config["weather"])
+        except (OSError, RuntimeError, ValueError):
+            pass
+    step = settings.get("step_minutes", 30)
+    interval = timedelta(minutes=step)
+    starts = [
+        now + index * interval
+        for index in range(ceil(settings.get("horizon_hours", 24) * 60 / step))
+    ]
+    ends = [start + interval for start in starts]
+    outdoor, solar, weather_source = forecast_grid(
+        rows,
+        starts,
+        outdoor_now,
+        weather.get("attributes", {}).get("temperature_unit", "°C"),
+    )
+    prices, tariff_source = tariffs(
+        states,
+        config | {"timezone": settings.get("timezone", "Europe/London")},
+        starts,
+        step,
+    )
+    fallback_cop = config.get("default_cop", 2.5)
+    base_outdoor = config.get("cop_reference_outdoor", 7)
+    slope = config.get("cop_outdoor_slope", 0.06)
+    cop = [
+        min(6.0, max(1.0, fallback_cop + slope * (value - base_outdoor)))
+        for value in outdoor
+    ]
+    lower, upper, absolute, weights = comfort_grid(
+        zones, rooms, ends, settings, live
+    )
+    result |= {
+        "rooms": rooms,
+        "times": [at.isoformat() for at in ends],
+        "time_start": [at.isoformat() for at in starts],
+        "outdoor": outdoor,
+        "prices": prices,
+        "cop_prediction": cop,
+        "weather_source": weather_source,
+        "tariff_source": tariff_source,
+        "comfort_min": lower,
+        "comfort_max": upper,
+    }
+    if any(value is None or not isfinite(value) for value in prices):
+        return result | {
+            "status": "tariff_unavailable",
+            "explanation": "There is no price for part of the horizon. Supply a complete forecast or a verified recurring tariff.",
+        }
+    if not trained:
+        return result | {
+            "status": "learning",
+            "explanation": "Waiting for a training history or a cold-start fit.",
+        }
+    tank_model, tank_summary = prepare_cylinder(
+        result.get("dhw"),
+        tank,
+        trained.get("dhw"),
+        starts,
+        outdoor,
+        step,
+        settings.get("timezone", "Europe/London"),
+        settings.get("plant_kw", 5),
+        result["mode"],
+    )
+    reserved = None
+    if tank_model is None:
+        mode = result["energy"]["mode"]
+        cylinder = result.get(
+            "dhw", {"active": mode == "dhw", "hygiene_active": mode == "hygiene"}
+        )
+        if tank.get("enabled") or cylinder["active"] or cylinder["hygiene_active"]:
+            reserved = reserve_observed_cycle(
+                cylinder,
+                tank,
+                starts,
+                step,
+                settings.get("timezone", "Europe/London"),
+            )
+            if any(reserved):
+                result["plant_reserved"] = reserved
+    models = [ZoneModel(**item) for item in trained["models"]]
+    recent_storage = observed.get("storage", trained["storage"])
+    initial_on = [bool(demand(states, zone)) for zone in zones]
+    changes = observed.get("demand_since", {})
+    elapsed = [
+        max(
+            0.0,
+            (now - (parsed_time(changes.get(zone["name"])) or now)).total_seconds()
+            / 60,
+        )
+        for zone in zones
+    ]
+    solution = plan(
+        models,
+        temperatures,
+        recent_storage,
+        outdoor,
+        solar,
+        prices,
+        cop,
+        lower,
+        upper,
+        absolute,
+        [zone.get("kw", 3) for zone in zones],
+        settings.get("plant_kw", 5),
+        step,
+        [zone.get("min_on", 30) for zone in zones],
+        [zone.get("min_off", 30) for zone in zones],
+        initial_on,
+        elapsed,
+        weights=weights,
+        time_limit=settings.get("solver_seconds", 5),
+        allow_floor_relaxation=True,
+        reserved_slots=reserved,
+        **({"dhw": tank_model} if tank_model else {}),
+    )
+    if tank.get("enabled"):
+        solution["dhw"] = tank_summary | solution.get("dhw", {})
+        annotate_dhw(solution, starts, ends, settings.get("timezone", "Europe/London"))
+    if solution.get("temperature"):
+        tz = ZoneInfo(settings.get("timezone", "Europe/London"))
+        next_starts = []
+        for index, zone in enumerate(zones):
+            active = [i for i, row in enumerate(solution["heat"]) if row[index] > 0.01]
+            if active:
+                first = active[0]
+                stop = next(
+                    (n for n in range(first + 1, len(starts)) if n not in active),
+                    len(starts),
+                )
+                next_starts.append(
+                    {
+                        "zone": zone["name"],
+                        "start": starts[first].isoformat(),
+                        "stop": ends[stop - 1].isoformat(),
+                        "temperature": solution["temperature"][stop - 1][index],
+                    }
+                )
+        solution["next_actions"] = next_starts
+        statements = [
+            f"{action['zone']} calls for heat at "
+            f"{timestamp(action['start']).astimezone(tz):%a %H:%M %Z}, "
+            f"with a predicted zone temperature of {action['temperature']:.1f}°C by "
+            f"{timestamp(action['stop']).astimezone(tz):%a %H:%M %Z}."
+            for action in next_starts
+        ]
+        if statements:
+            solution["explanation"] = " ".join(statements + [solution["explanation"]])
+        elif solution["status"] in ("optimal", "feasible_limit"):
+            solution["explanation"] = (
+                "No heating is scheduled in this horizon. " + solution["explanation"]
+            )
+        solution["electrical_kwh"] = sum(
+            sum(slot) / coeff * step / 60 for slot, coeff in zip(solution["heat"], cop)
+        )
+        if tank_model and solution["dhw"].get("heat"):
+            solution["space_electrical_kwh"] = solution["electrical_kwh"]
+            solution["dhw"]["electrical_kwh"] = sum(
+                max(0.0, slot) / coeff * step / 60
+                for slot, coeff in zip(solution["dhw"]["heat"], tank_model["cop"])
+            )
+            solution["electrical_kwh"] += solution["dhw"]["electrical_kwh"]
+    if not trained["ready"]:
+        explanation = solution.get("explanation") or ""
+        solution["explanation"] = f"Low-confidence model. {explanation}"
+    if any(room["source"] == "unavailable" for zone_rooms in rooms for room in zone_rooms):
+        solution["explanation"] += " The zone estimate is used for comfort planning where a room has no reliable reading."
+    return result | solution | {"seconds": round(monotonic() - began, 3)}
+
+
+def update_observation(states, settings, trained, previous, now):
+    config = settings["inputs"]
+    live = fresh_states(states, settings, now)
+    readings = energy(live, config)
+    tank = settings.get("dhw", {})
+    if tank.get("enabled") and binary(live, tank.get("hygiene_entity")) is True:
+        readings["mode"] = "hygiene"
+    prices, _ = tariffs(
+        states,
+        config | {"timezone": settings.get("timezone", "Europe/London")},
+        [now],
+        1,
+    )
+    readings["price"] = prices[0]
+    readings["thermal_energy_price"] = (
+        prices[0] / readings["cop"]
+        if prices[0] is not None and readings["cop"]
+        else None
+    )
+    local = now.astimezone(ZoneInfo(settings.get("timezone", "Europe/London")))
+    minute = local.hour * 60 + local.minute
+    for band in config.get("tariff_schedule", []):
+        lower, upper = clock(band["start"]), clock(band["end"])
+        active = (
+            lower <= minute < upper
+            if lower < upper
+            else minute >= lower or minute < upper
+        )
+        if active:
+            readings["band"] = band.get("band", "other")
+            break
+    demands = {zone["name"]: demand(live, zone) for zone in settings["zones"]}
+    last_seen = parsed_time(previous.get("observed_at"))
+    elapsed = (now - last_seen).total_seconds() / 60 if last_seen else 0
+    since = {
+        name: previous.get("demand_since", {}).get(name, now.isoformat())
+        if value is not None and value == previous.get("demands", {}).get(name)
+        else now.isoformat()
+        for name, value in demands.items()
+    }
+    result = {
+        "demands": demands,
+        "demand_since": since,
+        "observed_at": now.isoformat(),
+        "energy": readings,
+        "storage": [] if not trained else trained["storage"],
+    }
+    _, room_readings, _, result["temperature_anchors"] = zone_temperatures(
+        states, settings, now, anchors=previous.get("temperature_anchors"),
+    )
+    result["room_measurements"] = {
+        room["sensor"]: room["measured"] for zone_rooms in room_readings for room in zone_rooms
+    }
+    if tank.get("enabled"):
+        cylinder = read_cylinder(live, states, tank, readings["mode"])
+        result["dhw"] = {
+            "observed_current": cylinder["current"],
+            "observed_hygiene": cylinder["hygiene_active"],
+            "existing_schedule_prohibits": cylinder["existing_schedule_prohibits"],
+        }
+    if trained and 0 < elapsed <= 2 * settings.get("measure_minutes", 5):
+        stored = previous.get("storage", trained["storage"])
+        if len(stored) == len(trained["models"]):
+            result["storage"] = []
+            shares = [
+                zone.get("kw", 3)
+                if previous.get("demands", {}).get(zone["name"])
+                else 0.0
+                for zone in settings["zones"]
+            ]
+            total = sum(shares)
+            power = previous.get("energy", {})
+            thermal = (
+                (power.get("thermal_kw") or 0.0)
+                if power.get("mode") == "space"
+                else 0.0
+            )
+            for item, old, share in zip(trained["models"], stored, shares):
+                retention = item["retention"] ** (
+                    elapsed / settings.get("step_minutes", 30)
+                )
+                result["storage"].append(
+                    retention * old
+                    + (1 - retention) * (thermal * share / total if total else 0.0)
+                )
+    return result

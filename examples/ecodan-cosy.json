@@ -1,0 +1,68 @@
+{
+  "mode": "shadow",
+  "timezone": "Europe/London",
+  "plan_minutes": 60,
+  "step_minutes": 30,
+  "measure_minutes": 5,
+  "train_hours": 24,
+  "history_days": 21,
+  "horizon_hours": 24,
+  "plant_kw": 5,
+  "inputs": {
+    "weather": "weather.forecast_home",
+    "outdoor": "sensor.heatpump_controller_outside_temp",
+    "feed": "sensor.heatpump_controller_feed_temp",
+    "return": "sensor.heatpump_controller_return_temp",
+    "flow": "sensor.heatpump_controller_flow_rate",
+    "fixed_flow": 9,
+    "compressor_frequency": "sensor.heatpump_controller_compressor_frequency",
+    "compressor": "binary_sensor.heatpump_controller_compressor",
+    "mode": "sensor.heatpump_controller_operation_mode",
+    "defrost": "binary_sensor.heatpump_controller_defrost",
+    "cop": "sensor.heatpump_controller_estimated_cop",
+    "default_cop": 2.8,
+    "price_entity": "sensor.octopus_energy_electricity_METER_current_rate",
+    "tariff_entities": [
+      "event.octopus_energy_electricity_METER_current_day_rates",
+      "event.octopus_energy_electricity_METER_next_day_rates",
+      "event.octopus_energy_electricity_METER_previous_day_rates"
+    ],
+    "tariff_schedule": [
+      {"start":"00:00", "end":"04:00", "band":"standard"},
+      {"start":"04:00", "end":"07:00", "band":"cheap"},
+      {"start":"07:00", "end":"13:00", "band":"standard"},
+      {"start":"13:00", "end":"16:00", "band":"cheap"},
+      {"start":"16:00", "end":"19:00", "band":"peak"},
+      {"start":"19:00", "end":"22:00", "band":"standard"},
+      {"start":"22:00", "end":"00:00", "band":"cheap"}
+    ]
+  },
+  "dhw": {
+    "enabled": true,
+    "temperature_entity": "sensor.heatpump_controller_dhw_current_temp",
+    "setpoint_entity": "sensor.heatpump_controller_dhw_setpoint_value",
+    "restart_drop_entity": "sensor.heatpump_controller_dhw_max_temp_drop",
+    "prohibit_entity": "binary_sensor.heatpump_controller_dhw_prohibit",
+    "target_c": 46,
+    "restart_drop_c": 6,
+    "protected_windows": []
+  },
+  "zones": [
+    {
+      "name":"Downstairs", "kind":"underfloor", "climate":"climate.downstairs",
+      "kw":3.2, "min_on":60, "min_off":30,
+      "rooms": [
+        {"name":"Lounge","sensor":"sensor.lounge_environment_sensor_temperature","target":20.5,"absolute_min":17,"maximum":23},
+        {"name":"Living room","sensor":"sensor.living_room_environment_sensor_temperature","target":20.5,"absolute_min":17,"maximum":23}
+      ]
+    },
+    {
+      "name":"Upstairs", "kind":"radiator", "climate":"climate.upstairs",
+      "kw":2.7, "min_on":30, "min_off":30,
+      "rooms": [
+        {"name":"Main bedroom","sensor":"sensor.master_bedroom_environment_sensor_temperature","target":19.5,"absolute_min":16,"maximum":23},
+        {"name":"Second bedroom","sensor":"sensor.second_bedroom_environment_sensor_temperature","target":19.5,"absolute_min":16,"maximum":23}
+      ]
+    }
+  ]
+}

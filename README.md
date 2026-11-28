@@ -1,0 +1,72 @@
+# Heat Pump Optimiser
+
+A local Python service for planning space heating with Home Assistant. It learns a model for each zone from Recorder history and uses a rolling horizon to compare tariff-aware heating with a conventional thermostat baseline. The dashboard shows recent room temperatures, predicted trajectories, tariff prices, zone heat demand, comfort shortfalls and cost estimates.
+
+The default mode is **Shadow**. Use it for the initial installation and commissioning.
+
+## Run the simulation
+
+Use Python 3.13 with NumPy and SciPy.
+
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m heatpump --demo
+```
+
+Open the dashboard at [localhost:8080](http://localhost:8080). Try changing a room or zone comfort target and selecting **Save comfort settings**. The simulation supports `--scenario mild`, `winter`, `freezing`, `cold-snap`, and `sunny`. Run `python -m heatpump --demo --dhw` with the same environment to include a simulated hot-water cylinder.
+
+## Run against Home Assistant in Docker
+
+1. Use [the included Ecodan and Cosy example](examples/ecodan-cosy.json) as `settings.local.json`. A gitignored copy with the discovered reference installation's entity IDs has been prepared in this workspace. On other installations replace the entity IDs and zone configuration. Confirm that each selected room is actually served by its mapped thermostat.
+2. Copy `.env.example` to `.env`. Set `HA_URL` to a local Home Assistant address the container can resolve. Set `HA_TOKEN` to a dedicated Home Assistant long-lived access token. Keep the token in deployment secrets or the gitignored environment file. The connection uses the local API for states, Recorder history, and the response-only hourly forecast action. [Home Assistant authentication](https://developers.home-assistant.io/docs/auth_api/#long-lived-access-token)
+3. Start the container with `docker compose up -d --build`. Visit [localhost:8080](http://localhost:8080) on the Docker host. Initial training can take a few minutes while history is read. Replanning defaults to hourly. Set 15, 30, 60 or 1440 minutes in the dashboard as appropriate for shadow operation.
+4. Confirm that the status is **Shadow**. Review model confidence, input sources, the first planned action and both comfort shortfalls before interpreting the modelled cost difference.
+
+Docker Compose stores configuration changes, the latest plan, the fitted model and the energy ledger in a named volume. The mounted JSON seeds a fresh volume. Future edits apply through the dashboard. Recorder history used for training is cached in memory for incremental fetches and is fetched again on restart. The live room graph collects up to six hours of samples in memory.
+
+To use a token file, mount it into the container with read permission for UID 10001 and set `HA_TOKEN_FILE` to the path inside the container. The default dashboard port binds to loopback. For Home Assistant or another LAN client, set `UI_BIND_ADDRESS` to the Docker host's LAN interface and configure a strong `UI_PASSWORD`. Use a trusted network or HTTPS reverse proxy. The HTTP Basic username is `optimiser`.
+
+## Configure the model
+
+- **Comfort**. A zone can have any number of distinct room sensors. Edit room targets or apply one target to all rooms in a zone. Advanced settings provide per-room `schedule` intervals with local `start` and `target`, `tolerance`, `max_preheat`, `maximum`, `absolute_min`, `priority`, `occupancy` and `unoccupied_setback`. Occupancy is held at its current observed state over the horizon.
+- **Heating**. Set zone emitter type, approximate thermal capacity in kW and minimum on/off duration in minutes. Configure a `demand` binary sensor or use a mapped climate entity's `hvac_action`. On a shared heat source, allocator weights use observed single-zone delivery where there is sufficient data. Check attribution in the model report.
+- **Tariff**. Configure published price entities via `tariff_entities`. The reference mapping uses Octopus Energy events with `rates` and VAT-inclusive amounts. Supply field names and the rates attribute for other providers. A recurring schedule can supply explicit prices or infer a band from complete observed intervals. For a variable tariff such as Agile, omit recurrence so missing future prices are flagged. Use `price_entity` alone only for an actually flat tariff.
+- **Weather and energy**. Configure `weather` and `outdoor`. A missing hourly forecast falls back to observed outdoor temperature and is labelled accordingly. Configure the hydraulic sensors and optional independent electrical power sensor, reported power, or COP. The estimated cost excludes standing charges. Daily and monthly amounts cover logged intervals and can be incomplete.
+- **Learning**. Detailed historical coverage depends on Recorder retention, entity exclusions and telemetry updates. Training and validation are chronological. A ready model needs repeated active and idle episodes and usable multi-hour held-out predictions. Cold-start models support a preview with explicit low-confidence labelling.
+
+### Domestic hot water
+
+The Ecodan profile enables cylinder planning in Shadow and Assisted. The forecast shows cylinder temperature, the next suggested heating window, predicted reserve shortfalls, and DHW electricity cost. The joint plan allocates the shared heat pump to either the heating zones or the cylinder in each interval. The conventional baseline covers space heating, so the dashboard omits a joint savings estimate.
+
+The `dhw` settings accept the live cylinder temperature, normal setpoint, restart differential, and current DHW permit status. The planner models an effective tank temperature. It can infer capacity from Recorder recovery periods and expected draws from repeated temperature drops. Until enough history is available, the dashboard identifies its provisional 190-litre model and insufficient draw history. Set `volume_litres` if you know the capacity. An optional `draws` list with local `time` and thermal `kwh` overrides learned demand. The service reserve defaults to the observed normal target minus the controller's restart differential. It is a planning input for hot-water availability.
+
+Configure `hygiene_entity` if the controller exposes an active status and `protected_windows` with confirmed local `start`, `end`, and optional `days` such as `["sun"]`. An active hygiene cycle or configured window reserves the heat pump in the plan. The forecast does not credit heat from a protected cycle because its delivered energy is uncertain. The reference profile leaves future protection windows empty pending confirmation of the controller's schedule. It reads the existing Cosy permit state; a proposed window can fall outside the current automation schedule. Home Assistant and the FTC7 continue to run that schedule and the hygiene programme. [Ecodan ESPHome control and telemetry](https://github.com/gekkekoe/esphome-ecodan-hp/blob/main/asgard/manual.md)
+
+For an existing Docker volume, merge the new `dhw` block from the local profile into the dashboard's advanced settings. A fresh volume loads it automatically.
+
+### Thermostat control
+
+Modes are Disabled, Learning, Shadow, Assisted, Automatic and Override. Assisted presents recommendations in the dashboard for manual application. Automatic is a commissioning feature. It requires the deployment setting `ALLOW_AUTOMATIC=true`, top-level settings `control.verified: true` and `control.dry_run: false`, and a planning interval no longer than the planning step. Keep the supplied installation profile in Shadow until the raw data, capabilities and local thermostat scheduling have been checked.
+
+In the advanced configuration, each controlled zone needs a `control` object with the same `climate` entity as the zone and Celsius values for `min_setpoint`, `fallback_setpoint` and `max_setpoint`. Match the thermostat's step size when choosing the optional `boost_c` value, which can be up to 1°C. The top-level `control.verified` flag is a commissioning acknowledgement. Confirm that the fallback setpoints are acceptable conventional heating targets and that the existing thermostat programme and heat pump can run independently with a retained setpoint. Validate setpoint granularity, thermostat profiles, hold behaviour and manual changes onsite. Automatic operation is limited to climate setpoints and requires fresh sensors, a ready model and a feasible validated plan. The fallback and override state is shown in diagnostics.
+
+Actuation is limited to space-heating thermostat setpoints. Use Shadow or Assisted for combined room and cylinder recommendations. Flow-temperature control remains future work. Equipment and Home Assistant manage switching relays, frost protection, defrost, compressor operation, weather compensation, hydraulics and the DHW hygiene programme.
+
+## Home Assistant companion
+
+The Docker service owns learning and planning. The optional [HACS companion](custom_components/heat_pump_optimiser) adds sensors and buttons to Home Assistant. To distribute it through HACS, publish this repository, replace the manifest's repository URL and add it as an Integration custom repository. For manual evaluation, copy `custom_components/heat_pump_optimiser` under your Home Assistant configuration directory, restart Home Assistant and add **Heat Pump Optimiser Companion** in **Devices & services**. Configure the reachable dashboard URL and password. [HACS integration requirements](https://www.hacs.xyz/docs/publish/integration/)
+
+An [example Lovelace dashboard](examples/lovelace.yaml) uses the companion entities. Adjust the example IDs to match the entity registry. The Docker dashboard contains the future plan and cost graphs.
+
+## Historical replay and tests
+
+```sh
+.venv/bin/python -m heatpump.replay recording.json settings.local.json --output replay.json
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest -q
+```
+
+With the same environment variables as live mode, add `--capture` to write a read-only Recorder and forecast snapshot to a new recording file. A recording contains a `history` mapping from entity IDs to Recorder state rows and an ordered `frames` list. Each frame has an ISO 8601 `at` timestamp, `states` in the usual Home Assistant state format, and optionally an archived hourly `forecast` array as available at that time. Tariff publications belong in each frame's state attributes. Replay fits only on measurements available by that frame. Use archived forecasts for retrospective performance evaluation. Replay without forecasts uses a labelled observed-temperature persistence assumption.
+
+See the [design and commissioning assumptions](docs/design.md).

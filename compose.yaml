@@ -1,0 +1,21 @@
+services:
+  optimiser:
+    build: .
+    command: ["--settings", "/config/settings.json"]
+    environment:
+      HA_URL: ${HA_URL:?Set HA_URL in .env}
+      HA_TOKEN: ${HA_TOKEN:-}
+      HA_TOKEN_FILE: ${HA_TOKEN_FILE:-}
+      UI_PASSWORD: ${UI_PASSWORD:-}
+      UI_PUBLISHED_ADDRESS: ${UI_BIND_ADDRESS:-127.0.0.1}
+      ALLOW_AUTOMATIC: ${ALLOW_AUTOMATIC:-false}
+    ports:
+      - "${UI_BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    restart: unless-stopped
+    volumes:
+      - ./settings.local.json:/config/settings.json:ro
+      - optimiser-data:/data
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  optimiser-data:

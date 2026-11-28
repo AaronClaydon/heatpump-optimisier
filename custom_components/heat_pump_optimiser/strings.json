@@ -1,0 +1,20 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Heat Pump Optimiser Companion",
+        "description": "Connect this read-only Home Assistant companion to the separate optimiser container. The optional password is the container UI_PASSWORD.",
+        "data": {
+          "url": "Optimiser base URL",
+          "password": "Optional Basic Auth password"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Enter an HTTP or HTTPS URL with a host."
+    },
+    "abort": {
+      "already_configured": "This optimiser URL is already configured."
+    }
+  }
+}

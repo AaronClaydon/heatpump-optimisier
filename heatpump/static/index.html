@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heat Pump Optimiser</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div><h1>Heat Pump Optimiser</h1><p id="mode" role="status">Connecting</p></div><div class="actions"><button id="plan">Plan now</button><button id="train">Retrain</button></div></header>
+<main>
+<p id="error" role="alert" hidden></p>
+<section aria-labelledby="summary-title"><h2 id="summary-title">Upcoming heating</h2><p id="explanation"></p><div id="metrics"></div></section>
+<section id="hot-water" aria-labelledby="hot-water-title" hidden><h2 id="hot-water-title">Domestic hot water</h2><p id="hot-water-plan"></p><dl id="hot-water-details"></dl></section>
+<section id="charts" aria-label="Forecast graphs"></section>
+<section><h2>Comfort settings</h2><form id="settings"><label>Operating mode <select id="mode-select"><option value="disabled">Disabled</option><option value="learning">Learning</option><option value="shadow">Shadow · dry run</option><option value="assisted">Assisted · recommendations</option><option value="override">Override</option></select></label><label>Plan every (minutes) <input id="interval" type="number" min="1" max="1440"></label><div id="rooms"></div><div id="hot-water-settings" hidden><label><input id="hot-water-enabled" type="checkbox">Include domestic hot water in shadow plans</label></div><button>Save comfort settings</button></form></section>
+<section><h2>Diagnostics</h2><dl id="diagnostics"></dl><details><summary>Entity and schedule configuration</summary><p>Configure room sensors, thermostat entities, comfort schedules, tariffs, forecasts, and hot-water draws or protected windows.</p><form id="advanced"><label for="json-settings">Settings JSON</label><textarea id="json-settings" rows="18" spellcheck="false"></textarea><button>Save configuration</button></form><details><summary>Available Home Assistant entities</summary><pre id="entities"></pre></details></details><div class="actions"><button id="reset">Reset learned model</button></div></section>
+</main>
+</body>
+</html>

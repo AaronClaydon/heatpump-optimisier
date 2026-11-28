@@ -1,0 +1,25 @@
+title: Heat Pump Optimiser Companion
+views:
+  - title: Optimiser
+    path: heat-pump-optimiser
+    icon: mdi:heat-pump
+    cards:
+      - type: entities
+        title: Heat Pump Optimiser Companion
+        entities:
+          - entity: sensor.heat_pump_optimiser_companion_mode
+          - entity: sensor.heat_pump_optimiser_companion_plan_status
+          - entity: sensor.heat_pump_optimiser_companion_model_confidence
+          - entity: sensor.heat_pump_optimiser_companion_plan_cost
+          - entity: sensor.heat_pump_optimiser_companion_estimated_cop
+          - entity: sensor.heat_pump_optimiser_companion_thermal_output
+          - entity: sensor.heat_pump_optimiser_companion_electrical_power
+          - entity: sensor.heat_pump_optimiser_companion_hot_water_cylinder_temperature
+          - entity: button.heat_pump_optimiser_companion_request_plan
+          - entity: button.heat_pump_optimiser_companion_request_training
+      - type: history-graph
+        title: Zone temperatures
+        hours_to_show: 24
+        entities:
+          - entity: sensor.heat_pump_optimiser_companion_downstairs_current_temperature
+          - entity: sensor.heat_pump_optimiser_companion_upstairs_current_temperature
