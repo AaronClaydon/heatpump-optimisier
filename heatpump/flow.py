@@ -33,6 +33,15 @@ def validate_flow(config):
         raise ValueError("Select a valid entity for the heat pump operating mode")
     low = bounded(config, "min_c", 5, 70, 5)
     bounded(config, "max_c", low, 70, 70)
+    if not isinstance(config.get("live", False), bool):
+        raise ValueError("Live flow must be true or false")
+    if config.get("live"):
+        if not mode:
+            raise ValueError("Live flow requires the operating mode entity")
+        low = bounded(config, "min_c", 20, 55, None)
+        bounded(config, "max_c", low, 55, None)
+        bounded(config, "max_change_c_per_hour", 0.1, 12, None)
+        bounded(config, "min_hold_minutes", 15, 720, None)
     offsets = config.get("offsets_c", [-2, 0, 2])
     if (
         not isinstance(offsets, list)
@@ -119,6 +128,7 @@ def flow_scenarios(
     learned_curve=(),
     kinds=(),
     step_minutes=30,
+    fixed_reference=None,
 ):
     entity = config["reference_entity"]
     state = live.get(entity) or {}
@@ -169,7 +179,9 @@ def flow_scenarios(
     grid_low = ceil((low - native_min) / native_step - 1e-9)
     grid_high = floor((high - native_min) / native_step + 1e-9)
     reference_source = "Fixed-temperature reference (weather curve unverified)"
-    reference = [on_grid(target)] * len(outdoor)
+    reference = [
+        on_grid(fixed_reference if fixed_reference is not None else target)
+    ] * len(outdoor)
     if mode_text == COMPENSATION:
         curve = config.get("weather_curve") or learned_curve
         if curve and (
@@ -190,11 +202,7 @@ def flow_scenarios(
         return None, summary | {
             "reason": "The reference flow is outside the allowed comparison range."
         }
-    nominal = (
-        reference[0]
-        if reference_source.startswith(("Configured", "Weather curve estimated"))
-        else on_grid(target)
-    )
+    nominal = reference[0]
     if min(reference + [nominal]) - max(air) < MINIMUM_HEADROOM:
         return None, summary | {
             "reason": "Reference flow is too close to room temperature for a reliable emitter estimate."
@@ -211,6 +219,17 @@ def flow_scenarios(
             low - 1e-6 <= value <= high + 1e-6 and value > max(air) for value in values
         ):
             candidates.append(values)
+    initial_target = on_grid(target)
+    if moving:
+        if not low - 1e-6 <= initial_target <= high + 1e-6:
+            return None, summary | {
+                "reason": "The current controller target is outside the configured flow range."
+            }
+        # The controller can hold its current target while space heating or
+        # DHW prevents a change, even if the reference curve is moving.
+        held_target = [initial_target] * len(reference)
+        if held_target not in candidates:
+            candidates.append(held_target)
     if len(candidates) < 2:
         return None, summary | {
             "reason": "The device increment and configured range leave only the reference."
@@ -258,7 +277,7 @@ def flow_scenarios(
         options.update(
             max_step_c=config["max_change_c_per_hour"] * step_minutes / 60,
             hold_steps=ceil(config["min_hold_minutes"] / step_minutes),
-            initial_c=actual_flow if actual_flow is not None else on_grid(target),
+            initial_c=initial_target,
         )
     return options, summary | {
         "status": "estimated",

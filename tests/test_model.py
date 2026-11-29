@@ -1,6 +1,6 @@
 import numpy as np
 
-from heatpump.model import ZoneModel, advance, fit
+from heatpump.model import ZoneModel, advance, fit, training_split
 
 
 def test_advance_updates_storage_and_temperature():
@@ -68,6 +68,45 @@ def test_cold_start_priors_scale_with_step_and_support_shadow_heating():
     assert quarter_hour.models[0].gain == 0.06
     assert hour.models[0].gain == 0.24
     assert not half_hour.ready
+
+
+def test_partial_day_can_fit_a_provisional_model_with_chronological_holdout():
+    count = 33
+    heat = np.where((np.arange(count) // 4) % 2, 3.0, 0.0)[:, None]
+    outdoor = np.full(count, 8.0)
+    solar = np.zeros(count)
+    actual = ZoneModel(0.02, 0.2, 0.3, (0.0,))
+    temperatures = np.empty((count, 1))
+    temperatures[0] = 20.0
+    storage = [0.0]
+    for index in range(count - 1):
+        temperatures[index + 1], storage = advance(
+            [actual], temperatures[index], storage, outdoor[index], heat[index], 0
+        )
+
+    result = fit(temperatures, outdoor, heat, solar, ["radiator"], 30)
+    split = result.metrics["validation_split"]
+    assert 12 < split < count
+    assert result.metrics["zones"][0]["samples"] == split - 1
+    assert result.metrics["zones"][0]["forecasts"]["3h"]["samples"] > 0
+    assert result.models[0].solar == 0
+    assert not result.ready
+    assert 98 - training_split(98, 30) >= 48
+
+
+def test_partial_day_without_observed_heating_keeps_the_default_response():
+    count = 33
+    result = fit(
+        np.full((count, 1), 20.0),
+        np.full(count, 8.0),
+        np.zeros((count, 1)),
+        np.zeros(count),
+        ["underfloor"],
+        30,
+    )
+    assert result.metrics["zones"][0]["samples"] == 0
+    assert result.models[0].gain == 0.08
+    assert not result.ready
 
 
 def test_validation_reports_multiple_horizons_bias_and_heating_cooling():

@@ -75,3 +75,19 @@ def test_active_cylinder_uses_plant_exclusively_while_room_calls_for_heat():
     assert result["heat"][0][0] == 0
     assert result["heat"][1][0] > 0
     assert result["dhw"]["heat"][1] == 0
+
+
+def test_live_regular_dhw_finishes_cycle_before_returning_to_space_heating():
+    result = call(
+        dhw=base_dhw(
+            current=45, minimum=45.5, target=47, capacity_kwh_c=1.5, regular_cycle=True
+        ),
+        price=[0.1, 0.8],
+        low=[[18], [18]],
+        outdoor=[18, 18],
+        on_off=True,
+    )
+    assert result["status"] == "optimal"
+    assert result["dhw"]["active"] == [True, True]
+    assert result["dhw"]["predicted_temperature"][-1] >= 46.5 - 1e-6
+    assert all(abs(sum(row)) < 1e-6 for row in result["heat"])

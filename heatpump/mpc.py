@@ -38,6 +38,7 @@ def plan(
     dhw=None,
     reserved_slots=None,
     flow=None,
+    on_off=False,
 ) -> dict[str, Any]:
     """Plan zone heat dispatch. Bounds are (horizon, zones); temperatures follow each step."""
     T0 = np.asarray(temps, dtype=float).reshape(-1)
@@ -104,6 +105,8 @@ def plan(
                 "weights must be nonnegative per zone or have shape (horizon, zones)"
             )
     dt = step_minutes / 60
+    if on_off and caps.sum() > plant_kw:
+        caps = caps * (plant_kw / caps.sum())
     dispatch_caps = caps
     flow_count = 0
     if flow is not None:
@@ -128,6 +131,9 @@ def plan(
             or np.any(flow_cops <= 0)
         ):
             raise ValueError("Invalid shared flow scenarios")
+        if on_off:
+            total = flow_caps.sum(axis=2, keepdims=True)
+            flow_caps = flow_caps * (plant_kw / np.maximum(total, max(plant_kw, 1e-9)))
         dispatch_caps = flow_caps.max(axis=(0, 1))
     flow_changes = flow is not None and "max_step_c" in flow
     # Variable blocks: temperatures, heat, emitter state, on, starts, stops,
@@ -236,7 +242,9 @@ def plan(
             ub[dhw_shortfall[t]] = np.inf
             lb[dhw_unmet[t]] = 0
             ub[dhw_unmet[t]] = dhw_draw[t]
-            c[dhw_heat[t]] = prices[t] / dhw_cop[t] * dt
+            c[dhw_heat[t]] = (
+                (max(0.001, prices[t]) if on_off else prices[t]) / dhw_cop[t] * dt
+            )
             c[dhw_active[t]] = float(cycle_penalty)
             c[dhw_shortfall[t]] = 10000 * dt * (terminal_weight if t == h - 1 else 1)
             c[dhw_unmet[t]] = 1_000_000
@@ -272,7 +280,9 @@ def plan(
                     comfort_weight * dt * float(terminal_weight)
                 )
             if flow is None:
-                c[heat_index[t, j]] = prices[t] / cops[t] * dt
+                c[heat_index[t, j]] = (
+                    (max(0.001, prices[t]) if on_off else prices[t]) / cops[t] * dt
+                )
             c[start_index[t, j]] = float(cycle_penalty)
             c[floor_slack_index[t, j]] = 1_000_000.0 * dt
     A = []
@@ -324,7 +334,11 @@ def plan(
                 else:
                     rhs -= coeff * T0[j]
             row(d, rhs, rhs)
-            qmin = min(float(min_heat_kw), float(dispatch_caps[j]))
+            qmin = (
+                float(dispatch_caps[j])
+                if on_off and flow is None
+                else min(float(min_heat_kw), float(dispatch_caps[j]))
+            )
             row(
                 {heat_index[t, j]: 1, demand_index[t, j]: -float(dispatch_caps[j])},
                 upper=0,
@@ -388,6 +402,16 @@ def plan(
                         {flow_heat[t, k, j]: 1, flow_on[t, k]: -flow_caps[t, k, j]},
                         upper=0,
                     )
+                if on_off and not reserved[t]:
+                    # Binary room calls select the estimated emitter output
+                    # of the shared target, subject to a DHW valve diversion.
+                    full = float(dispatch_caps[j])
+                    delivery = {heat_index[t, j]: 1, demand_index[t, j]: -full} | dict(
+                        zip(flow_on[t], -flow_caps[t, :, j])
+                    )
+                    if dhw is not None:
+                        delivery[dhw_active[t]] = full
+                    row(delivery, lower=-full)
         if dhw is not None:
             qmin_dhw = min(float(min_heat_kw), dhw_kw)
             for j in range(z):
@@ -397,7 +421,7 @@ def plan(
                 )
             row({dhw_heat[t]: 1, dhw_active[t]: -dhw_kw}, upper=0)
             row({dhw_heat[t]: 1, dhw_active[t]: -qmin_dhw}, lower=0)
-            if reserved[t]:
+            if reserved[t] or (t == 0 and dhw.get("request_blocked_first")):
                 ub[dhw_active[t]] = 0
             if t == 0 and dhw_active_now and not reserved[t]:
                 lb[dhw_active[t]] = ub[dhw_active[t]] = 1
@@ -427,6 +451,22 @@ def plan(
             # A protected-cycle temperature above target may cool naturally;
             # discretionary DHW can restart only once it has cooled to target.
             row({dhw_temperature[t]: 1, dhw_active[t]: 150.0}, upper=dhw_target + 150.0)
+            if dhw.get("regular_cycle") and (t + 1 == h or not reserved[t + 1]):
+                # The FTC finishes a regular cycle at its target. Until the
+                # last slot of a cycle, assume it runs at useful output.
+                finish = {dhw_temperature[t]: 1, dhw_active[t]: -150.0}
+                if t + 1 < h:
+                    finish[dhw_active[t + 1]] = 150.0
+                    rate = 0.75 * dhw_kw
+                    row(
+                        {
+                            dhw_heat[t]: 1,
+                            dhw_active[t]: -rate,
+                            dhw_active[t + 1]: -rate,
+                        },
+                        lower=-rate,
+                    )
+                row(finish, lower=dhw_target - 0.5 - 150.0)
     # State and switching constraints. u_t-u_(t-1)=start-stop.
     init = np.asarray(initial_on, dtype=int).reshape(-1)
     age = np.asarray(elapsed, dtype=float).reshape(-1)

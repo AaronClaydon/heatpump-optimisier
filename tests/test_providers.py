@@ -1,6 +1,13 @@
 from datetime import datetime, timezone
 
-from heatpump.providers import energy, forecast_grid, number, tariffs, timestamp
+from heatpump.providers import (
+    energy,
+    forecast_grid,
+    number,
+    peak_tariff_windows,
+    tariffs,
+    timestamp,
+)
 
 
 def state(value, unit=None, **attrs):
@@ -255,3 +262,20 @@ def test_history_keeps_full_states_and_attribute_only_updates():
         "heating",
         "idle",
     ]
+
+
+def test_peak_windows_keep_exact_boundaries_and_both_dst_folds():
+    span = peak_tariff_windows(
+        "2026-11-29T15:39:20Z",
+        "2026-11-29T19:09:20Z",
+        [{"start": "16:00", "end": "19:00", "band": "peak"}],
+        "Europe/London",
+    )
+    assert span == [(timestamp("2026-11-29T16:00Z"), timestamp("2026-11-29T19:00Z"))]
+    span = peak_tariff_windows(
+        "2026-10-24T23:39Z",
+        "2026-10-25T03:09Z",
+        [{"start": "01:00", "end": "02:00", "band": "peak"}],
+        "Europe/London",
+    )
+    assert span == [(timestamp("2026-10-25T00:00Z"), timestamp("2026-10-25T02:00Z"))]

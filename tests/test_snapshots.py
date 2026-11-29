@@ -1,11 +1,37 @@
 from datetime import UTC, datetime, timedelta
 
+from heatpump import runtime
 from heatpump.coordinator import aligned, relevant
 from heatpump.runtime import Runtime
 from heatpump.simulation import Simulation, demo_settings
 from heatpump.snapshots import SnapshotStore
 
 NOW = datetime(2026, 11, 28, 1, 25, tzinfo=UTC)
+
+
+def test_default_training_sees_snapshots_older_than_a_week(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "now_utc", lambda: NOW)
+    settings = demo_settings() | {"recorder_bootstrap": False}
+    settings.pop("history_days")
+    demo = Simulation(now=NOW)
+    app = Runtime(tmp_path, demo, settings)
+    for days in (15, 8):
+        at = NOW - timedelta(days=days)
+        app.sensor_history.record(at, {}, [], days=60)
+    original_fit = runtime.fit_history
+    windows = []
+
+    def observe_window(history, start, end, settings, *, local_snapshots):
+        windows.append((start, [at for at, _ in local_snapshots]))
+        return original_fit(
+            history, start, end, settings, local_snapshots=local_snapshots
+        )
+
+    monkeypatch.setattr(runtime, "fit_history", observe_window)
+    app.tick()
+    assert app.snapshot()["sensor_history"]["retention_days"] == 14
+    assert windows == [(NOW - timedelta(days=14), [NOW - timedelta(days=8), NOW])]
+    assert len(app.sensor_history.load(NOW - timedelta(days=30), NOW)) == 2
 
 
 def test_snapshot_retention_and_restart_keep_only_selected_telemetry(tmp_path):

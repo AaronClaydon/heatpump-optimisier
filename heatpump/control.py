@@ -112,6 +112,12 @@ def _restore_blocker(settings, states, zone, climate, now):
         now, settings.get("timezone", "Europe/London"), tank
     ):
         return "existing cylinder programme"
+    return thermostat_blocker(settings, states, zone, climate, now)
+
+
+def thermostat_blocker(settings, states, zone, climate, now):
+    stale = settings.get("stale_minutes", 180)
+    tank = settings.get("dhw") or {}
     cfg = zone["control"]
     for key, entity in (
         ("hygiene", tank.get("hygiene_entity") if tank.get("enabled") else None),
@@ -264,12 +270,17 @@ def reconcile_owned(client, settings, journal, now, save):
 
 
 def dispatch(client, settings, status, observed, journal, now, save):
-    """The present planner proposes thermal power. It has no commissioned actuator model."""
+    """Restore legacy overrides before executing plans with the live adapter."""
     control = settings.get("control") or {}
     if settings.get("mode") != "automatic" or control.get("verified") is not True:
         return _result("shadow", "Thermostat control is disarmed.")
     if control.get("dry_run", True) is not False:
         return _result("dry_run", "Thermostat control is in dry run.")
-    # A valid forecast and a matching setpoint prove neither thermostat demand
-    # nor delivered heat. Only recovery of previously owned targets can write.
-    return reconcile_owned(client, settings, journal, now, save)
+    if journal.get("owned") or not all(
+        zone.get("control", {}).get("actuator") == "heatmiser_hold"
+        for zone in settings["zones"]
+    ):
+        return reconcile_owned(client, settings, journal, now, save)
+    from .live import execute
+
+    return execute(client, settings, status, observed, journal, now, save)

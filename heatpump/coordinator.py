@@ -26,9 +26,10 @@ from .flow import (
 )
 from .model import ZoneModel, fit, training_split
 from .mpc import plan
-from .providers import energy, forecast_grid, tariffs, timestamp
+from .providers import energy, forecast_grid, peak_tariff_windows, tariffs, timestamp
 from .settings import clock, room_limits, sensor_temperature
 from .temperatures import room_age_limit, zone_temperatures
+from .ventilation import excluded_intervals
 
 
 def parsed_time(value):
@@ -86,6 +87,7 @@ def relevant(settings):
         "solar_entity",
     )
     entities = {settings.get("inputs", {}).get(k) for k in keys}
+    entities.update(settings.get("ventilation", {}).get("contacts", []))
     if (flow := settings.get("flow", {})).get("enabled"):
         entities.update((flow.get("reference_entity"), flow.get("mode_entity")))
     for zone in settings["zones"]:
@@ -211,6 +213,10 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     config = settings["inputs"]
     thermal_limit = 1.5 * settings.get("plant_kw", 5)
     intervals = int((now - start) / step)
+    ventilation = settings.get("ventilation", {})
+    vented = excluded_intervals(
+        history, local_snapshots, start, intervals, step, ventilation
+    )
     measurements = aligned(
         history,
         (start + k * sample for k in range(intervals * substeps + 1)),
@@ -232,6 +238,10 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     ]
     for index, (snapshot, locally_sampled) in enumerate(measurements):
         at = start + index * sample
+        interval = index // substeps
+        affected = interval < len(vented) and vented[interval]
+        # This is a discrete setting, which ESPHome typically sends on change.
+        flow_mode = snapshot.get(flow_config.get("mode_entity"), {}).get("state", "")
         temperatures, room_readings, _, _ = zone_temperatures(
             snapshot, settings, at, live=locally_sampled
         )
@@ -251,7 +261,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
                 (room["sensor"], room["pair"])
                 for zone_rooms in room_readings
                 for room in zone_rooms
-                if room["pair"]
+                if room["pair"] and not affected
             ]
         )
         if locally_sampled:
@@ -287,15 +297,13 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
             )
             mode = tank_mode
         if flow_config.get("enabled"):
-            flow_mode = snapshot.get(flow_config.get("mode_entity"), {}).get(
-                "state", ""
-            )
             feed = readings["flow_temp"]
             feed_seen = state_time(
                 snapshot.get(config.get("feed")), live=locally_sampled
             )
             if (
-                mode == "space"
+                not affected
+                and mode == "space"
                 and str(flow_mode).strip().lower() == COMPENSATION
                 and outdoor is not None
                 and feed is not None
@@ -337,6 +345,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     )
     rows = rows[first:]
     tank_rows = tank_rows[first:]
+    vented = vented[first // substeps :]
     fit_start = start + first * sample
     split = training_split(len(rows[::substeps]), minutes)
     for index, (_, _, demands, mode, thermal, _) in enumerate(
@@ -346,7 +355,8 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
             offset_samples.setdefault(entity, {}).setdefault(pair["at"], pair["offset"])
         active = [i for i, value in enumerate(demands) if value]
         if (
-            mode == "space"
+            not vented[index // substeps]
+            and mode == "space"
             and None not in demands
             and len(active) == 1
             and thermal is not None
@@ -372,7 +382,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         valid = readings[np.isfinite(readings).all(axis=1)]
         aggregate.append(
             np.mean(valid, axis=0)
-            if len(valid) >= ceil(0.8 * substeps)
+            if not vented[index // substeps] and len(valid) >= ceil(0.8 * substeps)
             else np.full(len(zones), np.nan)
         )
     aggregate.append(np.full(len(zones), np.nan))
@@ -407,8 +417,16 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         "observed_weather_curve": observed_weather_curve(curve_samples),
         "metrics": fitted.metrics,
         "ready": bool(fitted.ready),
-        "control_ready": False,
-        "control_reason": "No commissioned thermostat action and heat-delivery model is available.",
+        "control_ready": bool(fitted.ready)
+        and all(
+            zone.get("control", {}).get("actuator") == "heatmiser_hold"
+            for zone in zones
+        ),
+        "control_reason": (
+            "The thermal model passes validation. Switch to Automatic to use configured actuators."
+            if fitted.ready
+            else "Waiting for a thermal model that passes validation."
+        ),
         "trained_at": now.isoformat(),
         "attribution": [
             "solo-zone history" if len(power) >= 6 else "configured capacity"
@@ -429,6 +447,12 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
             settings.get("timezone", "Europe/London"),
             settings.get("plant_kw", 5),
         )
+    if ventilation.get("contacts"):
+        result["opening_filter"] = {
+            "contacts": len(ventilation["contacts"]),
+            "excluded_intervals": sum(vented),
+            "step_minutes": minutes,
+        }
     return result
 
 
@@ -506,7 +530,7 @@ def annotate_dhw(solution, starts, ends, timezone):
         )
 
 
-def make_plan(client, states, settings, trained, observed, now):
+def make_plan(client, states, settings, trained, observed, now, *, flow_owner=None):
     began = monotonic()
     zones = settings["zones"]
     config = settings["inputs"]
@@ -653,22 +677,57 @@ def make_plan(client, states, settings, trained, observed, now):
         for zone in zones
     ]
     zone_kw = [zone.get("kw", 3) for zone in zones]
+    binary_calls = result["mode"] == "automatic" or all(
+        (zone.get("control") or {}).get("actuator") == "heatmiser_hold"
+        for zone in zones
+    )
+    if binary_calls:
+        zone_kw = [
+            min(limit, measured)
+            for limit, measured in zip(
+                zone_kw, trained.get("heat_allocation_kw", zone_kw)
+            )
+        ]
     flow_config = settings.get("flow", {})
     flow, flow_summary = None, None
-    if flow_config.get("enabled") and result["mode"] in ("shadow", "assisted"):
+    fixed_flow_live = (
+        result["mode"] == "automatic"
+        and flow_config.get("live")
+        and str(states.get(flow_config.get("mode_entity"), {}).get("state", "")).lower()
+        == "heat flow temperature"
+    )
+    if flow_config.get("enabled") and (
+        result["mode"] in ("shadow", "assisted") or fixed_flow_live
+    ):
         flow, flow_summary = flow_scenarios(
             flow_config,
-            live,
+            live
+            | {
+                key: states[key]
+                for key in (
+                    flow_config.get("reference_entity"),
+                    flow_config.get("mode_entity"),
+                )
+                if key in states
+                and (key == flow_config.get("mode_entity") or fixed_flow_live)
+            },
             temperatures,
             outdoor,
             cop,
             zone_kw,
             result["energy"]["flow_temp"]
-            if result["energy"]["mode"] == "space"
+            if result["energy"]["mode"] == "space" and not fixed_flow_live
             else None,
             learned_curve=trained.get("observed_weather_curve", ()),
             kinds=[zone["kind"] for zone in zones],
             step_minutes=step,
+            fixed_reference=(
+                flow_owner["original"]
+                if fixed_flow_live
+                and flow_owner
+                and flow_owner["entity"] == flow_config["reference_entity"]
+                else None
+            ),
         )
     plan_args = (
         models,
@@ -694,6 +753,7 @@ def make_plan(client, states, settings, trained, observed, now):
         "allow_floor_relaxation": True,
         "reserved_slots": reserved,
         "dhw": tank_model,
+        "on_off": binary_calls,
     }
     budget = settings.get("solver_seconds", 5)
     flow_budget = budget * 0.6 if flow is not None else budget
@@ -719,6 +779,7 @@ def make_plan(client, states, settings, trained, observed, now):
             solution = reference_plan
             flow_summary.update(
                 status="reference_plan",
+                used_reference_schedule=True,
                 reason=f"Shared-flow solve returned {diagnosis.replace('_', ' ')}. Showing the reference-flow plan.",
             )
         elif reference_plan["status"] in valid:
@@ -780,13 +841,72 @@ def make_plan(client, states, settings, trained, observed, now):
         elif flow is not None and solution["status"] == "absolute_minimum_unreachable":
             solution["flow"].update(
                 status="diagnostic",
-                reason="The indoor temperature floor could not be met. Flow targets are diagnostic only.",
+                reason=(
+                    flow_summary["reason"]
+                    if flow_summary.get("used_reference_schedule")
+                    else "The indoor temperature floor could not be met. Flow targets are diagnostic only."
+                ),
             )
     if tank.get("enabled"):
         solution["dhw"] = tank_summary | solution.get("dhw", {})
         annotate_dhw(solution, starts, ends, settings.get("timezone", "Europe/London"))
     if solution.get("temperature"):
         tz = ZoneInfo(settings.get("timezone", "Europe/London"))
+        peak_periods = []
+        for start, end in peak_tariff_windows(
+            starts[0], ends[-1], config.get("tariff_schedule", []), tz.key
+        ):
+            minutes = [
+                max(
+                    0.0,
+                    (min(end, slot_end) - max(start, slot_start)).total_seconds() / 60,
+                )
+                for slot_start, slot_end in zip(starts, ends)
+            ]
+            peak_periods.append(
+                {
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "zone_minutes": [
+                        sum(
+                            duration
+                            for duration, heat in zip(minutes, solution["heat"])
+                            if heat[index] > 0.01
+                        )
+                        for index in range(len(zones))
+                    ],
+                    "dhw_minutes": sum(
+                        duration
+                        for duration, active in zip(
+                            minutes, solution.get("dhw", {}).get("heat", [])
+                        )
+                        if active > 0.01
+                    ),
+                }
+            )
+        if peak_periods:
+            solution["peak_periods"] = peak_periods
+        if solution["status"] == "absolute_minimum_unreachable":
+            solution["floor_shortfall_by_zone"] = []
+            for index, zone in enumerate(zones):
+                temperatures = [row[index] for row in solution["temperature"]]
+                floors = [row[index] for row in absolute]
+                gaps = [
+                    max(0.0, floor - value)
+                    for floor, value in zip(floors, temperatures)
+                ]
+                degree_hours = sum(gaps) * step / 60
+                if degree_hours > 0.005:
+                    worst = max(range(len(gaps)), key=gaps.__getitem__)
+                    solution["floor_shortfall_by_zone"].append(
+                        {
+                            "zone": zone["name"],
+                            "degree_hours": degree_hours,
+                            "worst_at": ends[worst].isoformat(),
+                            "predicted_c": temperatures[worst],
+                            "minimum_c": floors[worst],
+                        }
+                    )
         next_starts = []
         for index, zone in enumerate(
             zones if solution["status"] in ("optimal", "feasible_limit") else ()
@@ -836,7 +956,17 @@ def make_plan(client, states, settings, trained, observed, now):
             solution["electrical_kwh"] += solution["dhw"]["electrical_kwh"]
     if not trained["ready"]:
         explanation = solution.get("explanation") or ""
-        solution["explanation"] = f"Low-confidence model. {explanation}"
+        unfitted = [
+            zone["name"]
+            for zone, metrics in zip(zones, trained.get("metrics", {}).get("zones", []))
+            if metrics.get("samples") == 0
+        ]
+        confidence = (
+            f"Provisional forecast. Default thermal response for {', '.join(unfitted)}."
+            if unfitted
+            else "Low-confidence model."
+        )
+        solution["explanation"] = f"{confidence} {explanation}"
     if any(
         room["source"] == "unavailable" for zone_rooms in rooms for room in zone_rooms
     ):
@@ -910,6 +1040,7 @@ def update_observation(states, settings, trained, previous, now):
             "observed_current": cylinder["current"],
             "observed_hygiene": cylinder["hygiene_active"],
             "existing_schedule_prohibits": cylinder["existing_schedule_prohibits"],
+            "deferral_active": cylinder["deferral_active"],
         }
     if trained:
         zones = settings["zones"]

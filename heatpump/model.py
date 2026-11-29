@@ -50,10 +50,15 @@ def advance(models: Sequence[ZoneModel], temps, storage, outdoor, heat, solar):
 
 def _bounded_fit(x, y, upper):
     """Nonnegative least squares with a small pure-NumPy fallback."""
+    informed = np.any(np.abs(x) > 1e-9, axis=0)
+    coefficients = np.zeros(x.shape[1])
+    if not informed.any():
+        return coefficients
+    x, upper = x[:, informed], upper[informed]
     try:
         from scipy.optimize import lsq_linear
 
-        return lsq_linear(x, y, bounds=(np.zeros(x.shape[1]), upper), lsmr_tol="auto").x
+        beta = lsq_linear(x, y, bounds=(np.zeros(x.shape[1]), upper), lsmr_tol="auto").x
     except ImportError:
         # Projected gradient descent, sufficient for the small per-zone systems.
         a = x.T @ x
@@ -62,7 +67,8 @@ def _bounded_fit(x, y, upper):
         beta = np.zeros(x.shape[1])
         for _ in range(1200):
             beta = np.clip(beta - (a @ beta - b) / max(eig, 1e-12), 0, upper)
-        return beta
+    coefficients[informed] = beta
+    return coefficients
 
 
 def _bound_passive_coefficients(beta, zones):
@@ -82,7 +88,10 @@ def _rmse(errors):
 
 def training_split(rows, step_minutes):
     days_steps = max(1, 24 * 60 // step_minutes)
-    return min(max(2, rows - max(days_steps, rows // 5)), rows - 1)
+    # Keep the chronological tail. Grow it towards a full day once there is
+    # enough history to reserve one without consuming the initial training day.
+    holdout = max(1, rows // 5, min(days_steps, rows - days_steps - 1))
+    return min(max(2, rows - holdout), rows - 1)
 
 
 def fit(
@@ -102,8 +111,9 @@ def fit(
         raise ValueError("outdoor/solar must be (n,), heat must match temperatures")
     if len(kinds) != zones or step_minutes <= 0:
         raise ValueError("one emitter kind per zone and positive step_minutes required")
-    # Hold out the final 20% (at least one day when data allows) in time order.
+    # Hold out the final 20%, growing to at least one day when data allows.
     split = training_split(rows, step_minutes)
+    full_holdout = rows - split >= 24 * 60 // step_minutes
     models, storage = [], []
     per_zone = []
     dt_scale = step_minutes / 30.0
@@ -126,6 +136,7 @@ def fit(
         for retention in retention_grid:
             rows_x, ys = [], []
             state = 0.0
+            heating_intervals = 0
             # Storage is initialized at zero for each contiguous usable sequence.
             for k in range(split - 1):
                 if not (
@@ -147,10 +158,18 @@ def fit(
                 features.append(sun[k])
                 rows_x.append(features)
                 ys.append(t[k + 1, i] - t[k, i])
+                heating_intervals += q[k, i] > 0.1
             if len(ys) < max(12, zones * 5):
+                continue
+            if (
+                not full_holdout
+                and min(heating_intervals, len(ys) - heating_intervals) < 3
+            ):
                 continue
             x, y = np.asarray(rows_x), np.asarray(ys)
             beta = _bound_passive_coefficients(_bounded_fit(x, y, upper), zones)
+            if not full_holdout and min(beta[0], beta[-2]) <= 1e-4 * dt_scale:
+                continue
             err = float(np.mean((x @ beta - y) ** 2))
             if best is None or err < best[0]:
                 best = (err, retention, beta, len(ys))
@@ -424,6 +443,7 @@ def fit(
     required_validation = min(forecast_steps["overnight"], max(1, rows - split))
     ready = bool(
         samples >= zones * 48
+        and full_holdout
         and coverage >= 0.8
         and informative
         and val_rmse is not None

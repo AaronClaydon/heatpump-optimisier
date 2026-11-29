@@ -1,6 +1,7 @@
 """Cylinder telemetry, demand learning and shadow scheduling inputs."""
 
 from datetime import timedelta
+from re import fullmatch
 from statistics import median
 from zoneinfo import ZoneInfo
 
@@ -27,6 +28,30 @@ def validate_dhw(config):
         raise ValueError(
             "Provide the existing normal cylinder target or a setpoint entity"
         )
+    if "request_entity" in config:
+        request = config["request_entity"]
+        permit = config.get("prohibit_entity")
+        if (
+            not isinstance(request, str)
+            or not fullmatch(r"(?:switch|button)\.[a-z0-9_]+", request)
+            or not isinstance(permit, str)
+            or not fullmatch(r"[a-z_]+\.[a-z0-9_]+", permit)
+            or request == permit
+        ):
+            raise ValueError(
+                "Live DHW requires a request switch or button and a separate prohibit status"
+            )
+        if request.startswith("switch."):
+            for key in ("setpoint_entity", "restart_drop_entity"):
+                if not isinstance(config.get(key), str) or not fullmatch(
+                    r"sensor\.[a-z0-9_]+", config[key]
+                ):
+                    raise ValueError(
+                        "Legacy DHW request switches require live setpoint and restart-drop sensors"
+                    )
+            bounded(config, "request_max_c", 30, 60, None)
+        elif "request_max_c" in config:
+            bounded(config, "request_max_c", 30, 60, None)
     for key, lo, hi, default in (
         ("target_c", 20, 70, 46),
         ("minimum_c", 10, 69, 35),
@@ -51,6 +76,33 @@ def validate_dhw(config):
             for day in window.get("days", [])
         ):
             raise ValueError("Protected DHW days must use mon through sun")
+    if deferral := config.get("deferral"):
+        if not isinstance(deferral, dict):
+            raise ValueError("DHW deferral must be an object")
+        for key, pattern in (
+            ("service", r"esphome\.[a-z0-9_]+"),
+            ("active_entity", r"binary_sensor\.[a-z0-9_]+"),
+        ):
+            value = deferral.get(key)
+            if not isinstance(value, str) or not fullmatch(pattern, value):
+                raise ValueError(
+                    "DHW deferral requires the ESPHome timed action and its active sensor"
+                )
+        if not config.get("request_entity") or not config.get("protected_windows"):
+            raise ValueError(
+                "DHW deferral requires a request action and confirmed hygiene windows"
+            )
+        conflicts = deferral.get("conflicting_automations", [])
+        if not isinstance(conflicts, list) or any(
+            not isinstance(entity, str)
+            or not fullmatch(r"automation\.[a-z0-9_]+", entity)
+            for entity in conflicts
+        ):
+            raise ValueError(
+                "Select valid Home Assistant automations that also use Prohibit DHW"
+            )
+        bounded(config, "minimum_c", 30, 60, None)
+        bounded(deferral, "temperature_buffer_c", 0.5, 5, 1)
     draws = config.get("draws", [])
     if len({clock(draw["time"]) for draw in draws}) != len(draws):
         raise ValueError("Combine draws at the same local time")
@@ -61,6 +113,25 @@ def validate_dhw(config):
 def cylinder_temperature(state):
     value = sensor_temperature(state)
     return value if value is not None and 3 <= value <= 75 else None
+
+
+def restart_drop_temperature(state):
+    """Read a cylinder restart differential in °C, without an absolute offset."""
+    if not state:
+        return None
+    value = number(state.get("state") if isinstance(state, dict) else state)
+    unit = (
+        str(
+            (state.get("attributes") or {}).get("unit_of_measurement", "")
+            if isinstance(state, dict)
+            else ""
+        )
+        .strip()
+        .lower()
+    )
+    if unit in ("°f", "f"):
+        value = value * 5 / 9 if value is not None else None
+    return value if value is not None and 0.5 <= value <= 30 else None
 
 
 def state_value(states, entity):
@@ -87,14 +158,8 @@ def read_cylinder(live, states, config, mode):
         if target is not None and normal_target is not None
         else (target if target is not None else normal_target)
     )
-    drop_state = states.get(config.get("restart_drop_entity"), {})
-    drop = number(drop_state.get("state"))
-    drop_unit = str(
-        drop_state.get("attributes", {}).get("unit_of_measurement", "")
-    ).lower()
-    if drop is not None and drop_unit in ("°f", "f"):
-        drop *= 5 / 9
-    if drop is None or not 0.5 <= drop <= 30:
+    drop = restart_drop_temperature(states.get(config.get("restart_drop_entity")))
+    if drop is None:
         drop = config.get("restart_drop_c", 6)
     minimum = (
         config.get("minimum_c", max(10, target - drop)) if target is not None else None
@@ -107,6 +172,9 @@ def read_cylinder(live, states, config, mode):
         "minimum": minimum,
         "hygiene_active": hygiene,
         "existing_schedule_prohibits": binary(states, config.get("prohibit_entity")),
+        "deferral_active": binary(
+            states, (config.get("deferral") or {}).get("active_entity")
+        ),
         "active": mode == "dhw" and not hygiene,
     }
 
@@ -270,7 +338,7 @@ def prepare_cylinder(
     trained = trained or {}
     if not config.get("enabled"):
         return None, {}
-    if mode == "automatic":
+    if mode == "automatic" and not config.get("request_entity"):
         return None, reading | {
             "status": "advisory_paused",
             "reason": "Use Shadow or Assisted for combined hot-water and room planning.",
@@ -321,6 +389,18 @@ def prepare_cylinder(
         ],
         "blocked": reserved,
         "active": reading["active"],
+        "regular_cycle": mode == "automatic",
+        # A denied request is different from a protected programme. Space
+        # heating can still use the plant when normal DHW is prohibited.
+        "request_blocked_first": mode == "automatic"
+        and (
+            (
+                reading["existing_schedule_prohibits"] is not False
+                and not reading.get("deferral_active")
+            )
+            or current >= target - 0.5
+        )
+        and not reading["active"],
     }
     summary = reading | {
         "status": "planned",

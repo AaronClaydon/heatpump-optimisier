@@ -14,7 +14,7 @@ from .coordinator import (
     update_observation,
 )
 from .providers import HA, timestamp
-from .settings import now_utc, save_json, validate
+from .settings import DEFAULT_HISTORY_DAYS, now_utc, save_json, validate
 
 
 class ArchivedForecast:
@@ -27,7 +27,7 @@ class ArchivedForecast:
 
 def replay(recording, settings):
     settings = validate(settings | {"mode": "shadow"})
-    fit_days = timedelta(days=settings.get("history_days", 21))
+    fit_days = timedelta(days=settings.get("history_days", DEFAULT_HISTORY_DAYS))
     train_every = timedelta(hours=settings.get("train_hours", 24))
     training, observed, results = {}, {}, []
     last_timestamp = None
@@ -63,7 +63,9 @@ def capture(client, settings):
     now = now_utc()
     history_entities = relevant(settings)
     history = client.history(
-        history_entities, now - timedelta(days=settings.get("history_days", 21)), now
+        history_entities,
+        now - timedelta(days=settings.get("history_days", DEFAULT_HISTORY_DAYS)),
+        now,
     )
     inputs = settings["inputs"]
     weather = inputs.get("weather")

@@ -1,0 +1,162 @@
+# Add as an ESPHome package alongside the Ecodan base and server-control-z1 packages.
+# Set this to the same cylinder floor as dhw.minimum_c in the optimiser.
+substitutions:
+  optimiser_dhw_minimum_c: "40.0"
+
+globals:
+  - id: optimiser_dhw_expires
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: optimiser_dhw_owned
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: optimiser_dhw_release_checks
+    type: uint8_t
+    restore_value: false
+    initial_value: '0'
+  - id: optimiser_dhw_release_last_command
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: optimiser_dhw_release_started
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: optimiser_dhw_saw_prohibit_on
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: optimiser_dhw_boot_recovery
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          // This key is intentionally separate from ESPHome globals: save and
+          // flush it synchronously before queuing a prohibit-ON command.
+          auto preference = global_preferences->make_preference<bool>(0xD4F3A201U);
+          bool owned = false;
+          preference.load(&owned);
+          id(optimiser_dhw_owned) = owned;
+          id(optimiser_dhw_boot_recovery) = owned;
+          id(status_server_control_prohibit_dhw).add_on_state_callback([](bool prohibited) {
+            if (prohibited && id(optimiser_dhw_owned))
+              id(optimiser_dhw_saw_prohibit_on) = true;
+          });
+
+binary_sensor:
+  - platform: template
+    id: optimiser_dhw_deferral_active
+    name: Optimiser DHW deferral active
+    entity_category: diagnostic
+    lambda: |-
+      return id(optimiser_dhw_owned);
+
+api:
+  actions:
+    - action: optimiser_dhw_deferral
+      variables:
+        seconds: int
+      then:
+        - lambda: |-
+            if (seconds == 0) {
+              if (id(optimiser_dhw_owned))
+                id(optimiser_dhw_expires) = (millis() - 1U) | 1U;
+              return;
+            }
+            auto &status = id(ecodan_instance).get_status();
+            using Mode = esphome::ecodan::Status::OperationMode;
+            const auto tank = status.get_tank_temperature();
+            if (seconds < 60 || seconds > 600 || id(optimiser_dhw_boot_recovery)
+                || !id(status_server_control).has_state() || !id(status_server_control).state
+                || !id(status_operation).has_state()
+                || !id(status_prohibit_dhw).has_state()
+                || (status.Operation != Mode::OFF && status.Operation != Mode::HEAT_ON)
+                || !id(status_defrost).has_state() || id(status_defrost).state
+                || !(tank >= ${optimiser_dhw_minimum_c} && tank <= 75.0f))
+              return;
+            const bool owned = id(optimiser_dhw_owned);
+            if ((!owned && id(status_prohibit_dhw).state)
+                || (owned && !id(status_prohibit_dhw).state)) return;
+            if (owned && (id(optimiser_dhw_expires) == 0
+                          || int32_t(millis() - id(optimiser_dhw_expires)) >= 0)) return;
+            id(optimiser_dhw_expires) = (millis() + uint32_t(seconds) * 1000U) | 1U;
+            if (!owned) {
+              auto preference = global_preferences->make_preference<bool>(0xD4F3A201U);
+              const bool durable_ownership = true;
+              if (!preference.save(&durable_ownership) || !global_preferences->sync()) {
+                const bool no_ownership = false;
+                preference.save(&no_ownership);
+                global_preferences->sync();
+                id(optimiser_dhw_expires) = 0;
+                return;
+              }
+              id(optimiser_dhw_owned) = true;
+              id(optimiser_dhw_release_checks) = 0;
+              id(optimiser_dhw_saw_prohibit_on) = false;
+              id(optimiser_dhw_boot_recovery) = false;
+              id(heatpump_switch_server_control_prohibit_dhw).turn_on();
+            }
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          const bool owned = id(optimiser_dhw_owned);
+          const auto &status = id(ecodan_instance).get_status();
+          using Mode = esphome::ecodan::Status::OperationMode;
+          const auto tank = status.get_tank_temperature();
+          if (owned && ((status.Operation != Mode::OFF && status.Operation != Mode::HEAT_ON)
+                        || !id(status_defrost).has_state() || id(status_defrost).state
+                        || !(tank >= ${optimiser_dhw_minimum_c} && tank <= 75.0f)))
+            id(optimiser_dhw_expires) = (millis() - 1U) | 1U;
+          if (owned && id(status_server_control_prohibit_dhw).has_state()
+              && id(status_server_control_prohibit_dhw).state)
+            id(optimiser_dhw_saw_prohibit_on) = true;
+          if (!owned) return;
+          if (id(optimiser_dhw_expires) != 0
+              && int32_t(millis() - id(optimiser_dhw_expires)) < 0) return;
+          if (!id(status_server_control).has_state()
+              || !id(status_server_control).state
+              || !id(status_server_control_prohibit_dhw).has_state()) return;
+
+          // Cached OFF is not proof of release: a previously queued ON may
+          // still be in flight. Queue a compensating OFF, retry at most once
+          // per minute while waiting, and require ON-then-OFF readback before
+          // clearing ownership. After reboot the old queue is gone, so a
+          // delayed post-boot OFF observation can recover a saved intent.
+          if (id(optimiser_dhw_release_started) == 0)
+            id(optimiser_dhw_release_started) = millis();
+          if (id(optimiser_dhw_release_last_command) == 0
+              || uint32_t(millis() - id(optimiser_dhw_release_last_command)) >= 60000U) {
+            id(heatpump_switch_server_control_prohibit_dhw).turn_off();
+            id(optimiser_dhw_release_last_command) = millis();
+          }
+          const bool release_confirmed = id(optimiser_dhw_saw_prohibit_on)
+              || (id(optimiser_dhw_boot_recovery)
+                  && uint32_t(millis() - id(optimiser_dhw_release_started)) >= 15000U);
+          if (release_confirmed && !id(status_server_control_prohibit_dhw).state
+              && !id(heatpump_switch_server_control_prohibit_dhw).state) {
+            if (id(optimiser_dhw_release_checks) < 3)
+              id(optimiser_dhw_release_checks)++;
+          } else {
+            id(optimiser_dhw_release_checks) = 0;
+          }
+          if (id(optimiser_dhw_release_checks) >= 3) {
+            auto preference = global_preferences->make_preference<bool>(0xD4F3A201U);
+            const bool no_ownership = false;
+            if (!preference.save(&no_ownership) || !global_preferences->sync()) return;
+            id(optimiser_dhw_owned) = false;
+            id(optimiser_dhw_expires) = 0;
+            id(optimiser_dhw_release_checks) = 0;
+            id(optimiser_dhw_release_last_command) = 0;
+            id(optimiser_dhw_release_started) = 0;
+            id(optimiser_dhw_saw_prohibit_on) = false;
+            id(optimiser_dhw_boot_recovery) = false;
+          }

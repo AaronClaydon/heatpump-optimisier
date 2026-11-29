@@ -5,9 +5,26 @@
   "step_minutes": 30,
   "measure_minutes": 5,
   "train_hours": 24,
-  "history_days": 21,
+  "history_days": 14,
+  "snapshot_days": 14,
   "horizon_hours": 24,
   "plant_kw": 5,
+  "ventilation": {
+    "min_open_minutes": 10,
+    "settle_minutes": 15,
+    "contacts": [
+      "binary_sensor.front_door_contact_sensor_contact",
+      "binary_sensor.corner_window_contact_sensor_contact",
+      "binary_sensor.kitchen_window_left_contact_sensor_contact",
+      "binary_sensor.kitchen_window_right_contact_sensor_contact",
+      "binary_sensor.lounge_window_contact_sensor_contact",
+      "binary_sensor.master_bedroom_window_contact_sensor_contact",
+      "binary_sensor.terrace_door_contact_sensor_contact",
+      "binary_sensor.lounge_terrace_door_contact_sensor_contact",
+      "binary_sensor.second_bedroom_door_right_contact",
+      "binary_sensor.second_bedroom_door_left_contact"
+    ]
+  },
   "inputs": {
     "weather": "weather.forecast_home",
     "outdoor": "sensor.heatpump_controller_outside_temp",
@@ -41,6 +58,11 @@
     "enabled": true,
     "reference_entity": "climate.heatpump_controller_zone_1_flow_temp",
     "mode_entity": "select.heatpump_controller_selected_operating_mode",
+    "live": true,
+    "min_c": 25,
+    "max_c": 40,
+    "max_change_c_per_hour": 4,
+    "min_hold_minutes": 30,
     "offsets_c": [
       -2,
       0,
@@ -53,6 +75,8 @@
     "setpoint_entity": "sensor.heatpump_controller_dhw_setpoint_value",
     "restart_drop_entity": "sensor.heatpump_controller_dhw_max_temp_drop",
     "prohibit_entity": "binary_sensor.heatpump_controller_dhw_prohibit",
+    "request_entity": "switch.heatpump_controller_regular_dhw",
+    "request_max_c": 53,
     "target_c": 46,
     "restart_drop_c": 6,
     "protected_windows": []
@@ -60,6 +84,10 @@
   "zones": [
     {
       "name":"Downstairs", "kind":"underfloor", "climate":"climate.downstairs",
+      "control": {
+        "actuator": "heatmiser_hold", "climate": "climate.downstairs",
+        "min_setpoint": 17, "max_setpoint": 23, "fallback_setpoint": 18, "temperature_unit": "°C"
+      },
       "kw":3.2, "min_on":60, "min_off":30,
       "rooms": [
         {"name":"Lounge","sensor":"sensor.lounge_environment_sensor_temperature","target":20.5,"absolute_min":17,"maximum":23},
@@ -68,6 +96,10 @@
     },
     {
       "name":"Upstairs", "kind":"radiator", "climate":"climate.upstairs",
+      "control": {
+        "actuator": "heatmiser_hold", "climate": "climate.upstairs",
+        "min_setpoint": 17, "max_setpoint": 23, "fallback_setpoint": 18, "temperature_unit": "°C"
+      },
       "kw":2.7, "min_on":30, "min_off":30,
       "rooms": [
         {"name":"Main bedroom","sensor":"sensor.master_bedroom_environment_sensor_temperature","target":19.5,"absolute_min":16,"maximum":23},

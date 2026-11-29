@@ -224,6 +224,23 @@ def test_sustained_and_rate_limited_flow_do_not_schedule_instant_changes():
     assert moving["heat"][0] == [0]
 
 
+def test_moving_flow_can_hold_the_actual_controller_target_in_a_reserved_slot():
+    inputs, live = scenario_settings(
+        weather_curve=[[2, 38], [6, 36]],
+        max_change_c_per_hour=4,
+        min_hold_minutes=30,
+    )
+    flow, summary = flow_scenarios(inputs, live, [18], [2, 6], [3, 3], [4], 37.5)
+    assert summary["actual_c"] == 37.5
+    assert flow["initial_c"] == 34
+    assert 34 in flow["targets_c"][0]
+
+    solution = call(flow=flow, reserved_slots=[True, False], low=[17])
+    assert solution["status"] == "optimal"
+    assert solution["flow"]["schedule_c"][0] == 34
+    assert solution["flow"]["planned_c"][0] is None
+
+
 def test_negative_tariff_does_not_reward_unneeded_space_heat():
     result = call(
         flow=options(), temps=[18], low=[18], outdoor=[18, 18], price=[-0.3, -0.3]
@@ -308,3 +325,9 @@ def test_diagnostic_flow_falls_back_without_publishing_an_action(monkeypatch):
     result = make_plan(sim, states, settings, trained, {}, now)
     assert result["flow"]["comparison"]["cost_difference"] == 0.5
     assert result["flow"]["next"]["target_c"] == 36
+
+    for zone in settings["zones"]:
+        zone["control"] = {"actuator": "heatmiser_hold"}
+    result = make_plan(sim, states, settings, trained, {}, now)
+    assert result["mode"] == "shadow"
+    assert calls[-1][1]["on_off"] is True

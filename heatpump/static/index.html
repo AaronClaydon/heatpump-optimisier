@@ -12,6 +12,14 @@
 <main>
 <p id="error" role="alert" hidden></p>
 <section aria-labelledby="summary-title"><h2 id="summary-title">Upcoming heating</h2><p id="explanation"></p><div id="metrics"></div></section>
+<section id="plan-overview" aria-labelledby="plan-overview-title" hidden>
+  <h2 id="plan-overview-title">Heating plan overview</h2>
+  <p id="plan-overview-note" hidden></p>
+  <canvas id="plan-overview-chart" role="img" aria-label="Shared flow temperature and planned heating periods on the same time axis"></canvas>
+  <input id="plan-overview-interval" type="range" min="0" value="0" aria-label="Plan interval">
+  <p id="plan-overview-detail"></p>
+  <ul id="plan-overview-peak" aria-label="Heating during peak tariffs" hidden></ul>
+</section>
 <section id="hot-water" aria-labelledby="hot-water-title" hidden><h2 id="hot-water-title">Domestic hot water</h2><p id="hot-water-plan"></p><dl id="hot-water-details"></dl></section>
 <section id="charts" aria-label="Forecast graphs"></section>
 <section><h2>Comfort settings</h2><form id="settings"><label>Operating mode <select id="mode-select"><option value="disabled">Disabled</option><option value="learning">Learning</option><option value="shadow">Shadow · dry run</option><option value="assisted">Assisted · recommendations</option><option value="override">Override</option></select></label><label>Plan every (minutes) <input id="interval" type="number" min="1" max="1440"></label><div id="rooms"></div><div id="hot-water-settings" hidden><label><input id="hot-water-enabled" type="checkbox">Include domestic hot water in shadow plans</label></div><button>Save comfort settings</button></form></section>

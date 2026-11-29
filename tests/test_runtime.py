@@ -22,7 +22,7 @@ def simulated():
 def test_rolling_two_zone_plan_and_restart(tmp_path, simulated, monkeypatch):
     now = simulated.anchor
     monkeypatch.setattr("heatpump.runtime.now_utc", lambda: now)
-    app = Runtime(tmp_path, simulated, demo_settings())
+    app = Runtime(tmp_path, simulated, demo_settings() | {"snapshot_days": 7})
     app.tick()
     actual = app.snapshot()["status"]
     assert actual["status"] in ("optimal", "feasible_limit")
@@ -37,7 +37,7 @@ def test_rolling_two_zone_plan_and_restart(tmp_path, simulated, monkeypatch):
     assert actual["baseline"]["cost"] > 0
     assert actual["weather_source"] == "weather forecast"
     assert actual["next_actions"]
-    changed = demo_settings()
+    changed = demo_settings() | {"snapshot_days": 7}
     changed["zones"][0]["rooms"][0]["target"] = 20.6
     app.configure(changed)
     restarted = Runtime(tmp_path, simulated, None)

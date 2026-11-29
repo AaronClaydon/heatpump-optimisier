@@ -14,7 +14,7 @@ from .coordinator import (
     state_time,
     update_observation,
 )
-from .settings import now_utc, save_json, validate
+from .settings import DEFAULT_HISTORY_DAYS, now_utc, save_json, validate
 from .snapshots import SnapshotStore
 
 LOG = logging.getLogger(__name__)
@@ -33,15 +33,52 @@ class Runtime:
         saved_settings = self.read("settings", initial)
         if "flow" not in saved_settings and initial and "flow" in initial:
             saved_settings = saved_settings | {"flow": initial["flow"]}
+        if initial:
+            seeded_zones = {
+                zone.get("climate"): zone
+                for zone in initial.get("zones", [])
+                if zone.get("climate") and "control" in zone
+            }
+            saved_settings = saved_settings | {
+                "zones": [
+                    zone
+                    if "control" in zone or zone.get("climate") not in seeded_zones
+                    else zone | {"control": seeded_zones[zone["climate"]]["control"]}
+                    for zone in saved_settings["zones"]
+                ]
+            }
+            for section, entity, keys in (
+                (
+                    "flow",
+                    "reference_entity",
+                    (
+                        "live",
+                        "min_c",
+                        "max_c",
+                        "min_hold_minutes",
+                        "max_change_c_per_hour",
+                    ),
+                ),
+                ("dhw", "temperature_entity", ("request_entity", "request_max_c")),
+            ):
+                source, saved = (
+                    initial.get(section, {}),
+                    saved_settings.get(section, {}),
+                )
+                if source.get(entity) and source.get(entity) == saved.get(entity):
+                    saved_settings[section] = {
+                        key: source[key] for key in keys if key in source
+                    } | saved
         disarmed = saved_settings.get("mode") == "automatic" and not self.automatic
         if disarmed:
             saved_settings = saved_settings | {"mode": "shadow"}
         self.settings = validate(saved_settings, automatic=self.automatic)
         self.sensor_history = SnapshotStore(self.directory / "sensor-history.sqlite3")
         self.snapshot_summary = self.sensor_history.summary(
-            now_utc(), self.settings.get("snapshot_days", 7)
+            now_utc(), self.settings.get("snapshot_days", DEFAULT_HISTORY_DAYS)
         )
         self.last_snapshot = parsed_time(self.snapshot_summary["latest"])
+        self.snapshot_entities = None
         self.model = self.read("model", {})
         if self.model.get("signature") != self.signature(self.settings):
             self.model = {}
@@ -53,6 +90,7 @@ class Runtime:
         self.observed = {}
         self.ledger = self.read("energy", {})
         self.journal = self.read("control", {})
+        self.control_recovering = False
         self.catalogue = []
         self.room_history = []
         self.last_plan = None
@@ -105,12 +143,12 @@ class Runtime:
         ]
         return json.dumps(
             [
-                "thermal-validation-v3",
+                "thermal-validation-v5",
                 settings.get("step_minutes", 30),
                 settings.get("room_fresh_minutes", 20),
                 settings.get("stale_minutes", 180),
-                settings.get("history_days", 21),
-                settings.get("snapshot_days", 7),
+                settings.get("history_days", DEFAULT_HISTORY_DAYS),
+                settings.get("snapshot_days", DEFAULT_HISTORY_DAYS),
                 settings.get("recorder_bootstrap", True),
                 zones,
                 relevant(settings),
@@ -118,6 +156,11 @@ class Runtime:
                     key: inputs.get(key)
                     for key in ("fluid_coefficient", "fixed_flow", "solar_scale")
                 },
+                *(
+                    [settings["ventilation"]]
+                    if settings.get("ventilation", {}).get("contacts")
+                    else []
+                ),
                 *(
                     [
                         {
@@ -140,21 +183,54 @@ class Runtime:
         settings = validate(settings, automatic=self.automatic)
         signature = self.signature(settings)
         with self.lock:
-            if self.settings.get("mode") == "automatic" and self.journal.get("owned"):
+            active = self.settings.get("mode") == "automatic"
+
+            def mappings(cfg):
+                return (
+                    [
+                        (zone.get("climate"), zone.get("control"))
+                        for zone in cfg["zones"]
+                    ],
+                    *(cfg.get(key) for key in ("control", "inputs", "flow", "dhw")),
+                )
+
+            if active and (
+                settings.get("mode") != "automatic"
+                or mappings(settings) != mappings(self.settings)
+            ):
                 from .control import reconcile_owned
+                from .live import recover_live
 
                 # Recovery uses the original mappings before mode or entity changes.
-                recovery = reconcile_owned(
-                    self.client,
-                    self.settings,
-                    self.journal,
-                    now_utc(),
-                    self.save_control,
-                )
-                if self.journal.get("owned"):
-                    raise ValueError(
-                        "Thermostat recovery is pending. " + recovery["reason"]
+                for recover in (reconcile_owned, recover_live):
+                    recovery = recover(
+                        self.client,
+                        self.settings,
+                        self.journal,
+                        now_utc(),
+                        self.save_control,
                     )
+                    if recovery["mode"] == "recovery_pending":
+                        # The ESP watchdog owns the remaining release and
+                        # survives the mode change. Stop issuing new commands
+                        # even when its readback is still outstanding.
+                        if (
+                            recover is recover_live
+                            and settings.get("mode") != "automatic"
+                            and self.journal.get("dhw_deferral")
+                            and not any(
+                                self.journal.get(key)
+                                for key in ("owned", "holds", "flow")
+                            )
+                        ):
+                            continue
+                        # Suspend new commands while the requested exit is waiting
+                        # for Home Assistant to acknowledge the restore.
+                        self.control_recovering = True
+                        raise ValueError(
+                            "Control recovery is pending. " + recovery["reason"]
+                        )
+            self.control_recovering = False
             self.write("settings", settings)
             if signature != self.signature(self.settings):
                 self.model = {}
@@ -190,6 +266,9 @@ class Runtime:
                 "automatic_available": self.automatic,
                 "control_recovery": {
                     "owned": self.journal.get("owned", {}),
+                    "holds": self.journal.get("holds", {}),
+                    "flow": self.journal.get("flow"),
+                    "dhw_deferral": self.journal.get("dhw_deferral"),
                     "events": self.journal.get("events", []),
                 },
                 "demo": getattr(self.client, "demo", False),
@@ -232,11 +311,24 @@ class Runtime:
             except Exception:
                 LOG.exception("Optimiser update failed")
                 with self.lock:
+                    control = {}
+                    if self.settings.get("mode") == "automatic":
+                        from .live import recover_live
+
+                        control = {
+                            "control": recover_live(
+                                self.client,
+                                self.settings,
+                                self.journal,
+                                now_utc(),
+                                self.save_control,
+                            )
+                        }
                     self.status = {
                         "status": "unavailable",
                         "mode": self.settings.get("mode", "shadow"),
                         "explanation": "The update failed. Check the container logs and Home Assistant connection.",
-                    }
+                    } | control
                     self.last_measurement = now_utc()
             self.wakeup.wait(20)
 
@@ -273,14 +365,17 @@ class Runtime:
         now = now_utc()
         self.last_measurement = now
         entities = relevant(settings)
-        snapshot_days = settings.get("snapshot_days", 7)
-        if self.last_snapshot is None or now - self.last_snapshot >= timedelta(
-            minutes=measure_minutes
+        snapshot_days = settings.get("snapshot_days", DEFAULT_HISTORY_DAYS)
+        if (
+            self.snapshot_entities != entities
+            or self.last_snapshot is None
+            or now - self.last_snapshot >= timedelta(minutes=measure_minutes)
         ):
             summary = self.sensor_history.record(
                 now, states, entities, days=snapshot_days
             )
             self.last_snapshot = now
+            self.snapshot_entities = entities
             with self.lock:
                 self.snapshot_summary = summary
         catalogue = sorted(
@@ -310,14 +405,15 @@ class Runtime:
         if retrain or (train_due and model_due):
             self.training_attempt = now
             start = now - timedelta(
-                days=min(settings.get("history_days", 21), snapshot_days)
+                days=min(
+                    settings.get("history_days", DEFAULT_HISTORY_DAYS), snapshot_days
+                )
             )
             local = self.sensor_history.load(start, now)
             history = {}
             recorder_end = local[0][0] if local else now
-            if settings.get(
-                "recorder_bootstrap", True
-            ) and recorder_end - start > timedelta(minutes=10):
+            use_recorder = settings.get("recorder_bootstrap", True)
+            if use_recorder and recorder_end - start > timedelta(minutes=10):
                 try:
                     history = self.training_history(entities, start, recorder_end)
                 except (OSError, RuntimeError, ValueError) as exc:
@@ -325,6 +421,23 @@ class Runtime:
                         "Recorder bootstrap unavailable, training from local snapshots: %s",
                         exc,
                     )
+            contacts = set(settings.get("ventilation", {}).get("contacts", []))
+            if use_recorder and local and contacts:
+                # Older snapshots collected before contact tracking still
+                # supply temperatures. Fill their contact history separately.
+                first_with_contacts = next(
+                    (at for at, states in local if contacts <= states.keys()), now
+                )
+                if first_with_contacts > recorder_end:
+                    try:
+                        opening_history = self.client.history(
+                            sorted(contacts), recorder_end, first_with_contacts
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        LOG.warning("Previous contact history unavailable: %s", exc)
+                    else:
+                        for entity, events in opening_history.items():
+                            history.setdefault(entity, []).extend(events)
             candidate = fit_history(
                 history, start, now, settings, local_snapshots=local
             )
@@ -353,7 +466,15 @@ class Runtime:
                 "explanation": "Collecting data and learning the property’s thermal response.",
             }
         elif force or trained or plan_due:
-            status = make_plan(self.client, states, settings, model, observation, now)
+            status = make_plan(
+                self.client,
+                states,
+                settings,
+                model,
+                observation,
+                now,
+                flow_owner=self.journal.get("flow"),
+            )
         if status is not None:
             status = status | {"energy": observation["energy"]}
             if "dhw" in observation:
@@ -374,18 +495,32 @@ class Runtime:
                 if "dhw" in observation:
                     self.status["dhw"] = self.status.get("dhw", {}) | observation["dhw"]
             if mode == "automatic":
-                from .control import dispatch
+                from .control import dispatch, reconcile_owned
+                from .live import recover_live
 
                 planning = status if status is not None else self.status
-                action = dispatch(
-                    self.client,
-                    settings,
-                    planning,
-                    observation,
-                    self.journal,
-                    now,
-                    self.save_control,
-                )
+                command_time = now_utc()
+                if self.control_recovering:
+                    recover = (
+                        reconcile_owned if self.journal.get("owned") else recover_live
+                    )
+                    action = recover(
+                        self.client,
+                        settings,
+                        self.journal,
+                        command_time,
+                        self.save_control,
+                    )
+                else:
+                    action = dispatch(
+                        self.client,
+                        settings,
+                        planning,
+                        observation,
+                        self.journal,
+                        command_time,
+                        self.save_control,
+                    )
                 if status is not None:
                     status = status | {"control": action}
                 elif planning.get("control") != action:

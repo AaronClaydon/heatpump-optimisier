@@ -103,6 +103,196 @@ function draw(canvas, times, series, unit, stepped) {
   });
 }
 
+function renderPlanOverview(status) {
+  const section = $("#plan-overview");
+  const canvas = $("#plan-overview-chart");
+  const control = $("#plan-overview-interval");
+  const detail = $("#plan-overview-detail");
+  const starts = (status.time_start || []).map(Date.parse);
+  const ends = (status.times || []).map(Date.parse);
+  if (!starts.length || starts.length !== ends.length || !status.heat?.length ||
+      !starts.every((start, i) => Number.isFinite(start) && ends[i] > start)) {
+    section.hidden = true;
+    return;
+  }
+
+  const dhw = starts.map((_, i) => status.dhw?.active?.[i] === true
+    ? "on" : status.plant_reserved?.[i] || status.dhw?.protected?.[i] ? "reserved" : "off");
+  const zoneColours = ["#006457", "#434f9f", "#00758c", "#824470", "#426525"];
+  const lanes = (status.zones || []).map((name, zone) => ({
+    name, colour: zoneColours[zone % zoneColours.length],
+    states: starts.map((_, i) => {
+      const heat = status.heat[i]?.[zone];
+      const active = Number.isFinite(heat) ? heat > .01 : status.demand?.[i]?.[zone] === true;
+      return dhw[i] === "off" && active ? "on" : "off";
+    }),
+  }));
+  const spaceHeatingPlanned = lanes.some((lane) => lane.states.includes("on"));
+  if (snapshot.settings.dhw?.enabled || dhw.some((state) => state !== "off")) {
+    lanes.push({name: "Hot water", colour: "#b4511c", states: dhw});
+  }
+  const flow = starts.map((_, i) => status.flow?.planned_c?.[i]);
+  const targets = flow.filter(Number.isFinite);
+  const diagnostic = status.status === "absolute_minimum_unreachable";
+  const note = $("#plan-overview-note");
+  note.hidden = !diagnostic;
+  note.textContent = "No feasible schedule. Shading shows the heating tested by the diagnostic solve.";
+  const tickTime = new Intl.DateTimeFormat(undefined, {
+    timeZone: snapshot.settings.timezone || "Europe/London", hour: "2-digit",
+    minute: "2-digit", timeZoneName: "short",
+  });
+  const fullTime = new Intl.DateTimeFormat(undefined, {
+    timeZone: snapshot.settings.timezone || "Europe/London", weekday: "short",
+    hour: "2-digit", minute: "2-digit", timeZoneName: "short",
+  });
+  const peak = (status.peak_periods || []).map((window) => ({
+    ...window, start: Date.parse(window.start), end: Date.parse(window.end),
+  }));
+  const peakSummary = $("#plan-overview-peak");
+  peakSummary.replaceChildren();
+  peakSummary.hidden = !peak.length;
+  const durationLabel = (value) => {
+    const minutes = Math.round(value), hours = Math.floor(minutes / 60), rest = minutes % 60;
+    return [hours ? hours + " h" : "", rest ? rest + " min" : ""].filter(Boolean).join(" ") || "off";
+  };
+  for (const period of peak) {
+    const summary = (status.zones || []).map((zone, i) => zone + " " + durationLabel(period.zone_minutes[i]));
+    if (snapshot.settings.dhw?.enabled) summary.push("Hot water " + durationLabel(period.dhw_minutes));
+    element("li", `Peak tariff ${fullTime.formatRange(new Date(period.start), new Date(period.end))} · ${summary.join(" · ")}`, peakSummary);
+  }
+  const first = starts[0], last = ends.at(-1), span = last - first;
+  const chosen = Number(control.dataset.at);
+  let selected = starts.findIndex((start, i) => chosen >= start && chosen < ends[i]);
+  if (selected < 0) selected = 0;
+  control.max = starts.length - 1;
+  control.disabled = starts.length === 1;
+  canvas.style.height = (120 + lanes.length * 28) + "px";
+  section.hidden = false;
+
+  const left = () => canvas.clientWidth < 480 ? 91 : 112;
+  function paint() {
+    const width = canvas.clientWidth, height = canvas.clientHeight, dpr = devicePixelRatio || 1;
+    const labelWidth = left(), right = 10, plotWidth = width - labelWidth - right;
+    if (plotWidth <= 0 || !height) return;
+    control.style.marginLeft = labelWidth + "px";
+    control.style.width = plotWidth + "px";
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.font = "11px system-ui";
+    const x = (at) => labelWidth + (at - first) / span * plotWidth;
+    const top = 14, bottom = 77, lanesTop = 90;
+    ctx.fillStyle = "#edf5ee";
+    ctx.fillRect(labelWidth, top, plotWidth, bottom - top);
+    lanes.forEach((lane, row) => {
+      const y = lanesTop + row * 28;
+      ctx.fillStyle = "#edf2ef";
+      ctx.fillRect(labelWidth, y, plotWidth, 21);
+      ctx.fillStyle = lane.colour;
+      ctx.fillRect(0, y + 7, 7, 7);
+      ctx.fillStyle = "#183236";
+      ctx.fillText(lane.name, 12, y + 14, labelWidth - 17);
+      lane.states.forEach((state, i) => {
+        if (state === "off") return;
+        const start = x(starts[i]), end = x(ends[i]);
+        ctx.fillStyle = state === "reserved" ? "#d6b9a4" : lane.colour;
+        ctx.fillRect(start, y, end - start, 21);
+        if (state === "reserved") {
+          ctx.strokeStyle = lane.colour;
+          ctx.setLineDash([2, 2]);
+          ctx.beginPath(); ctx.moveTo(start, y + 10.5); ctx.lineTo(end, y + 10.5); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      });
+    });
+
+    const axisY = height - 9;
+    for (const period of peak) {
+      const start = x(period.start), end = x(period.end);
+      ctx.fillStyle = "#a46320";
+      ctx.fillRect(start, top - 8, end - start, 4);
+      ctx.strokeStyle = "#a46320";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(start, top - 4); ctx.lineTo(start, axisY - 14);
+      ctx.moveTo(end, top - 4); ctx.lineTo(end, axisY - 14);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    const columns = width < 480 ? 2 : width < 720 ? 4 : 6;
+    for (let i = 0; i <= columns; i++) {
+      const at = first + i * span / columns, plotX = x(at);
+      ctx.strokeStyle = "#c4d1cc";
+      ctx.beginPath(); ctx.moveTo(plotX, top); ctx.lineTo(plotX, axisY - 14); ctx.stroke();
+      const label = tickTime.format(at);
+      const textWidth = ctx.measureText(label).width;
+      ctx.fillStyle = "#345153";
+      ctx.fillText(label, Math.max(labelWidth, Math.min(plotX - textWidth / 2, width - textWidth)), axisY);
+    }
+
+    ctx.fillStyle = "#253b61";
+    ctx.fillText("Shared flow", 0, (top + bottom) / 2);
+    if (targets.length) {
+      const min = Math.floor(Math.min(...targets)) - 1, max = Math.ceil(Math.max(...targets)) + 1;
+      const y = (value) => bottom - (value - min) / (max - min) * (bottom - top);
+      ctx.fillText(max + "°C", labelWidth - 32, top + 5);
+      ctx.fillText(min + "°C", labelWidth - 32, bottom);
+      ctx.strokeStyle = "#253b61";
+      ctx.lineWidth = 2;
+      if (diagnostic) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      flow.forEach((target, i) => {
+        if (!Number.isFinite(target)) return;
+        if (Number.isFinite(flow[i - 1]) && ends[i - 1] === starts[i]) ctx.lineTo(x(starts[i]), y(target));
+        else ctx.moveTo(x(starts[i]), y(target));
+        ctx.lineTo(x(ends[i]), y(target));
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineWidth = 1;
+    } else {
+      ctx.fillText(spaceHeatingPlanned
+        ? "Flow forecast unavailable" : "No space-heating flow scheduled",
+        labelWidth + 8, (top + bottom) / 2, plotWidth - 16);
+    }
+    ctx.strokeStyle = "#142c31";
+    const cursor = x((starts[selected] + ends[selected]) / 2);
+    ctx.beginPath(); ctx.moveTo(cursor, top); ctx.lineTo(cursor, axisY - 14); ctx.stroke();
+  }
+
+  function select(index) {
+    selected = index;
+    control.value = index;
+    control.dataset.at = starts[index];
+    const active = lanes.filter((lane) => lane.states[index] === "on").map((lane) => lane.name);
+    if (dhw[index] === "reserved") active.push("Hot water reserved");
+    const bits = [
+      `${fullTime.format(starts[index])}–${fullTime.format(ends[index])}`,
+      active.join(", ") || "No heating scheduled",
+    ];
+    if (Number.isFinite(flow[index])) bits.push("Flow " + format(flow[index], " °C", 1));
+    const period = peak.find(({start, end}) => start < ends[index] && end > starts[index]);
+    if (period) bits.push(period.start <= starts[index] && period.end >= ends[index] ? "Peak tariff" : "Partly peak tariff");
+    if (diagnostic) bits.push("Diagnostic forecast");
+    detail.textContent = bits.join(" · ");
+    control.setAttribute("aria-valuetext", detail.textContent);
+    paint();
+  }
+  function point(event) {
+    const at = first + span * (event.offsetX - left()) / (canvas.clientWidth - left() - 10);
+    const index = starts.findIndex((start, i) => at >= start && at < ends[i]);
+    if (index >= 0 && index !== selected) select(index);
+  }
+  canvas.onpointermove = (event) => { if (event.pointerType === "mouse") point(event); };
+  canvas.onclick = point;
+  control.oninput = () => select(Number(control.value));
+  select(selected);
+  const observer = new ResizeObserver(paint);
+  observer.observe(canvas);
+  canvasObservers.push(observer);
+}
+
 function renderStatus() {
   const status = snapshot.status;
   const mode = status.control?.mode === "restored" ? "fallback"
@@ -135,6 +325,13 @@ function renderStatus() {
       totals.push(["Modelled cost difference", format(status.baseline.cost - cost, " GBP")]);
     }
   }
+  if (status.status === "absolute_minimum_unreachable") {
+    for (const zone of status.floor_shortfall_by_zone || []) {
+      totals.push([zone.zone + " minimum-temperature shortfall", format(zone.degree_hours, " °C·h")],
+        [zone.zone + " largest gap · " + timeLabel(zone.worst_at),
+          `${format(zone.predicted_c, " °C", 1)} forecast / ${format(zone.minimum_c, " °C", 1)} modelled minimum`]);
+    }
+  }
   if (flow?.comparison) {
     totals.push([flow.reference_source + " MPC cost", format(flow.comparison.cost, " GBP")],
       ["Reference MPC comfort shortfall", format(flow.comparison.comfort_degree_hours, " °C·h")]);
@@ -155,6 +352,7 @@ function renderStatus() {
   }
   canvasObservers.forEach((observer) => observer.disconnect());
   canvasObservers = [];
+  renderPlanOverview(status);
   $("#charts").replaceChildren();
   graph("Electricity price", status.time_start, [{name: "GBP/kWh", values: status.prices || []}], "£", true);
   graph("Outdoor forecast", status.time_start, [{name: "Outdoor temperature", values: status.outdoor || []}], "°C");
@@ -168,7 +366,7 @@ function renderStatus() {
     if (flow.diagnostic_c) series.push({name: "Infeasible flow scenario", values: [...flow.diagnostic_c, null]});
     const shortfall = flow.diagnostic_floor_degree_hours ?? (flow.status === "diagnostic" ? status.absolute_degree_hours : null);
     graph("Shared space-heating flow", times, series, "°C", true,
-      Number.isFinite(shortfall) ? `Infeasible scenario · minimum temperature shortfall ${format(shortfall, " °C·h")}` : undefined);
+      Number.isFinite(shortfall) ? `${status.model?.ready ? "Infeasible scenario" : "Provisional forecast"} · minimum temperature shortfall ${format(shortfall, " °C·h")}` : undefined);
   }
   $("#hot-water").hidden = !snapshot.settings.dhw?.enabled || !hotWater;
   if (hotWater && snapshot.settings.dhw?.enabled) {
@@ -185,7 +383,8 @@ function renderStatus() {
       ["Expected draws", hotWater.demand_source || "Unavailable"],
       ["Cylinder model", hotWater.capacity_source || "Unavailable"],
       ["Efficiency model", hotWater.cop_source || "Unavailable"],
-      ["Existing DHW schedule", hotWater.existing_schedule_prohibits === true ? "Currently prohibits DHW"
+      ["FTC hot-water permit", hotWater.deferral_active === true ? "Temporarily deferred by the optimiser"
+        : hotWater.existing_schedule_prohibits === true ? "Currently prohibits DHW"
         : hotWater.existing_schedule_prohibits === false ? "Currently permits DHW" : "Permit state unavailable"],
     ];
     if (hotWater.observed_hygiene ?? hotWater.hygiene_active) fields.push(["Hygiene programme", "Active"]);
@@ -226,6 +425,7 @@ function renderStatus() {
   const diagnostics = $("#diagnostics");
   diagnostics.replaceChildren();
   const sensorHistory = snapshot.sensor_history;
+  const openingFilter = status.model?.opening_filter;
   const temperatureSources = (status.zones || []).flatMap((zone, index) => {
     const thermostat = status.thermostats?.[index];
     const storage = status.storage_kw_bounds?.[index];
@@ -252,11 +452,17 @@ function renderStatus() {
   });
   for (const [label, value] of [
     ["Plan status", status.status],
-    ["Thermostat control", status.control?.reason || status.model?.control_reason || "Advisory only"],
-    ["Thermostats awaiting recovery", Object.keys(snapshot.control_recovery?.owned || {}).join(", ") || "None"],
+    ["Equipment control", status.control?.reason || status.model?.control_reason || "Advisory only"],
+    ["Owned overrides", [
+      ...Object.keys(snapshot.control_recovery?.owned || {}),
+      ...Object.keys(snapshot.control_recovery?.holds || {}),
+      snapshot.control_recovery?.flow?.entity,
+    ].filter(Boolean).join(", ") || "None"],
     ["Zone temperature forecast", status.model?.ready ? "Validated with observed heat" : "Learning or low confidence"],
     ["Training completed", status.model?.trained_at],
     ["Training history", status.model?.history_source],
+    ...(openingFilter ? [["Window and door filter",
+      `${openingFilter.contacts} contacts · ${openingFilter.excluded_intervals} × ${openingFilter.step_minutes}-minute training intervals excluded`]] : []),
     ["History samples", status.model?.samples],
     ["Training temperature coverage", format(
       Number.isFinite(status.model?.metrics?.coverage) ? status.model.metrics.coverage * 100 : null, "%", 0)],
@@ -291,7 +497,7 @@ function renderSettings() {
   if (editing) return;
   const modeSelect = $("#mode-select");
   if (snapshot.automatic_available && !modeSelect.querySelector('option[value="automatic"]')) {
-    const option = element("option", "Automatic · recovery only", modeSelect);
+    const option = element("option", "Automatic · live equipment control", modeSelect);
     option.value = "automatic";
   }
   modeSelect.value = settings.mode || "shadow";
@@ -346,6 +552,15 @@ $("#settings").addEventListener("submit", (event) => {
   const settings = structuredClone(snapshot.settings);
   settings.mode = $("#mode-select").value;
   settings.plan_minutes = Number($("#interval").value);
+  if (settings.mode === "automatic" && snapshot.settings.mode !== "automatic") {
+    if (!settings.zones.every((zone) => zone.control?.actuator === "heatmiser_hold")) {
+      error("Configure a timed-hold actuator and setpoint limits for each zone in Advanced settings.");
+      return;
+    }
+    if (!confirm("Enable live control of the configured thermostats, flow target and hot water when the thermal model passes validation?")) return;
+    settings.control = {...settings.control, verified: true, dry_run: false};
+    settings.plan_minutes = Math.min(settings.plan_minutes, settings.step_minutes || 30);
+  }
   if (settings.dhw?.temperature_entity) settings.dhw.enabled = $("#hot-water-enabled").checked;
   $("#rooms").querySelectorAll("[data-room]").forEach((input) => {
     settings.zones[input.dataset.zone].rooms[input.dataset.room].target = Number(input.value);

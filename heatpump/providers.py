@@ -73,7 +73,7 @@ class RejectRedirect(HTTPRedirectHandler):
 
 
 class HA:
-    """Small REST client. Does not cache or write except explicit set_temperature."""
+    """Small REST client with explicit equipment operations."""
 
     def __init__(self, url: str, token: str, timeout: float = 20):
         self.url = url.rstrip("/")
@@ -176,6 +176,41 @@ class HA:
             },
         )
 
+    def hold_temperature(self, entity_id, temperature, minutes):
+        hours, minutes = divmod(minutes, 60)
+        return self._request(
+            "POST",
+            "/api/services/heatmiserneo/hold_on",
+            {
+                "entity_id": entity_id,
+                "hold_temperature": temperature,
+                "hold_duration": f"{hours:02}:{minutes:02}:00",
+            },
+        )
+
+    def release_temperature(self, entity_id):
+        return self._request(
+            "POST",
+            "/api/services/heatmiserneo/hold_off",
+            {"entity_id": entity_id},
+        )
+
+    def request_hot_water(self, entity_id):
+        domain = entity_id.split(".", 1)[0]
+        if domain not in ("switch", "button"):
+            raise ValueError("Hot-water request must be a switch or button entity")
+        return self._request(
+            "POST",
+            f"/api/services/{domain}/{'turn_on' if domain == 'switch' else 'press'}",
+            {"entity_id": entity_id},
+        )
+
+    def set_hot_water_deferral(self, service, seconds):
+        domain, action = service.split(".", 1)
+        return self._request(
+            "POST", f"/api/services/{domain}/{action}", {"seconds": seconds}
+        )
+
 
 def _state(states, entity):
     return states.get(entity) if entity else None
@@ -237,6 +272,27 @@ def _local_band(dt, schedule, tz):
         ):
             return band.get("band", f"{band['start']}-{band['end']}")
     return None
+
+
+def peak_tariff_windows(start, end, schedule, timezone_name):
+    """Find labelled peak periods in the forecast horizon, on an absolute timeline."""
+    if not any(band.get("band") == "peak" for band in schedule):
+        return []
+    tz = ZoneInfo(timezone_name)
+    cursor = timestamp(start)
+    end = timestamp(end)
+    windows = []
+    while cursor < end:
+        boundary = min(
+            end, cursor.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        )
+        if _local_band(cursor, schedule, tz) == "peak":
+            if windows and windows[-1][1] == cursor:
+                windows[-1] = windows[-1][0], boundary
+            else:
+                windows.append((cursor, boundary))
+        cursor = boundary
+    return windows
 
 
 def tariffs(states: dict, config: dict, starts, step_minutes: int) -> tuple[list, str]:

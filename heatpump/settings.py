@@ -2,9 +2,12 @@
 
 from datetime import datetime
 from math import isfinite
+from re import fullmatch
 from zoneinfo import ZoneInfo
 
 from .providers import number
+
+DEFAULT_HISTORY_DAYS = 14
 
 
 def bounded(record, key, minimum, maximum, default):
@@ -60,8 +63,8 @@ def validate(settings, *, automatic=False):
     bounded(settings, "solver_seconds", 0.5, 120, 5)
     bounded(settings, "measure_minutes", 1, 60, 5)
     bounded(settings, "train_hours", 1, 168, 24)
-    bounded(settings, "history_days", 1, 60, 21)
-    bounded(settings, "snapshot_days", 1, 60, 7)
+    bounded(settings, "history_days", 1, 60, DEFAULT_HISTORY_DAYS)
+    bounded(settings, "snapshot_days", 1, 60, DEFAULT_HISTORY_DAYS)
     if not isinstance(settings.get("recorder_bootstrap", True), bool):
         raise ValueError("recorder_bootstrap must be true or false")
     bounded(settings, "stale_minutes", 5, 720, 180)
@@ -80,7 +83,9 @@ def validate(settings, *, automatic=False):
         "override",
         "automatic",
     ):
-        raise ValueError("Choose Disabled, Learning, Shadow, Assisted or Override")
+        raise ValueError(
+            "Choose Disabled, Learning, Shadow, Assisted, Override or Automatic"
+        )
     if mode == "automatic":
         control = settings.get("control", {})
         if (
@@ -146,6 +151,8 @@ def validate(settings, *, automatic=False):
                     "Automatic bounds must span at most 6°C with fallback above the minimum"
                 )
             bounded(control, "boost_c", 0, 1, 0.5)
+            if control.get("actuator") not in (None, "heatmiser_hold"):
+                raise ValueError("Select a supported thermostat actuator")
         for room in zone["rooms"]:
             sensor = room["sensor"]
             if not sensor.startswith("sensor.") or sensor in seen:
@@ -191,12 +198,37 @@ def validate(settings, *, automatic=False):
             if key in band:
                 bounded(band, key, -100, 100, None)
     validate_dhw(settings.get("dhw", {}))
+    if (
+        mode == "automatic"
+        and settings.get("dhw", {}).get("enabled")
+        and settings["dhw"].get("request_entity")
+        and not inputs.get("compressor")
+    ):
+        raise ValueError("Live hot water requires the compressor status entity")
     flow = settings.get("flow", {})
     validate_flow(flow)
     if flow.get("enabled") and flow["reference_entity"] in climates:
         raise ValueError(
             "Use the supply-temperature climate entity, separate from room thermostats"
         )
+    ventilation = settings.get("ventilation", {})
+    if not isinstance(ventilation, dict):
+        raise ValueError("Ventilation settings must be an object")
+    contacts = ventilation.get("contacts", [])
+    if (
+        not isinstance(contacts, list)
+        or any(
+            not isinstance(entity, str)
+            or not fullmatch(r"binary_sensor\.[a-z0-9_]+", entity)
+            for entity in contacts
+        )
+        or len(set(contacts)) != len(contacts)
+    ):
+        raise ValueError(
+            "Ventilation contacts must be distinct Home Assistant binary sensors"
+        )
+    bounded(ventilation, "min_open_minutes", 5, 180, 10)
+    bounded(ventilation, "settle_minutes", 0, 180, 15)
     return settings
 
 
