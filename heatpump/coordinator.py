@@ -18,6 +18,12 @@ from .dhw import (
     read_cylinder,
     reserve_observed_cycle,
 )
+from .flow import (
+    COMPENSATION,
+    flow_scenarios,
+    observed_weather_curve,
+    reference_scenario,
+)
 from .model import ZoneModel, fit, training_split
 from .mpc import plan
 from .providers import energy, forecast_grid, tariffs, timestamp
@@ -80,6 +86,8 @@ def relevant(settings):
         "solar_entity",
     )
     entities = {settings.get("inputs", {}).get(k) for k in keys}
+    if (flow := settings.get("flow", {})).get("enabled"):
+        entities.update((flow.get("reference_entity"), flow.get("mode_entity")))
     for zone in settings["zones"]:
         entities.update(
             (
@@ -213,6 +221,10 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     tank_rows = []
     tank = settings.get("dhw", {})
     single_zone_power = [[] for _ in zones]
+    flow_config = settings.get("flow", {})
+    curve_samples = []
+    previous_feed = None
+    stable_feed_samples = 0
     offset_samples = {}
     all_pairs = []
     room_observations = [
@@ -274,6 +286,34 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
                 )
             )
             mode = tank_mode
+        if flow_config.get("enabled"):
+            flow_mode = snapshot.get(flow_config.get("mode_entity"), {}).get(
+                "state", ""
+            )
+            feed = readings["flow_temp"]
+            feed_seen = state_time(
+                snapshot.get(config.get("feed")), live=locally_sampled
+            )
+            if (
+                mode == "space"
+                and str(flow_mode).strip().lower() == COMPENSATION
+                and outdoor is not None
+                and feed is not None
+                and thermal is not None
+                and thermal > 0.5
+                and feed_seen is not None
+                and timedelta(minutes=-1) <= at - feed_seen <= timedelta(minutes=10)
+            ):
+                stable_feed_samples = (
+                    stable_feed_samples + 1
+                    if previous_feed is not None and abs(feed - previous_feed) <= 1
+                    else 1
+                )
+                if stable_feed_samples >= 3:
+                    curve_samples.append((outdoor, feed))
+                previous_feed = feed
+            else:
+                previous_feed, stable_feed_samples = None, 0
         rows.append(
             (
                 temperatures,
@@ -364,6 +404,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         "storage": [sum(bounds) / 2 for bounds in storage_bounds],
         "storage_kw_bounds": storage_bounds,
         "heat_allocation_kw": shares,
+        "observed_weather_curve": observed_weather_curve(curve_samples),
         "metrics": fitted.metrics,
         "ready": bool(fitted.ready),
         "control_ready": False,
@@ -611,7 +652,25 @@ def make_plan(client, states, settings, trained, observed, now):
         )
         for zone in zones
     ]
-    solution = plan(
+    zone_kw = [zone.get("kw", 3) for zone in zones]
+    flow_config = settings.get("flow", {})
+    flow, flow_summary = None, None
+    if flow_config.get("enabled") and result["mode"] in ("shadow", "assisted"):
+        flow, flow_summary = flow_scenarios(
+            flow_config,
+            live,
+            temperatures,
+            outdoor,
+            cop,
+            zone_kw,
+            result["energy"]["flow_temp"]
+            if result["energy"]["mode"] == "space"
+            else None,
+            learned_curve=trained.get("observed_weather_curve", ()),
+            kinds=[zone["kind"] for zone in zones],
+            step_minutes=step,
+        )
+    plan_args = (
         models,
         temperatures,
         recent_storage,
@@ -622,26 +681,116 @@ def make_plan(client, states, settings, trained, observed, now):
         lower,
         upper,
         absolute,
-        [zone.get("kw", 3) for zone in zones],
+        zone_kw,
         settings.get("plant_kw", 5),
         step,
         [zone.get("min_on", 30) for zone in zones],
         [zone.get("min_off", 30) for zone in zones],
         initial_on,
         elapsed,
-        weights=weights,
-        time_limit=settings.get("solver_seconds", 5),
-        allow_floor_relaxation=True,
-        reserved_slots=reserved,
-        **({"dhw": tank_model} if tank_model else {}),
     )
+    plan_options = {
+        "weights": weights,
+        "allow_floor_relaxation": True,
+        "reserved_slots": reserved,
+        "dhw": tank_model,
+    }
+    budget = settings.get("solver_seconds", 5)
+    flow_budget = budget * 0.6 if flow is not None else budget
+    solution = plan(*plan_args, **plan_options, flow=flow, time_limit=flow_budget)
+    if flow is not None:
+        reference_plan = plan(
+            *plan_args,
+            **plan_options,
+            flow=reference_scenario(flow),
+            time_limit=budget - flow_budget,
+        )
+        valid = ("optimal", "feasible_limit")
+        if solution["status"] not in valid and (
+            reference_plan["status"] in valid
+            or (not solution.get("temperature") and reference_plan.get("temperature"))
+        ):
+            diagnosis = solution["status"]
+            if diagnosis == "absolute_minimum_unreachable":
+                flow_summary["diagnostic_c"] = solution.get("flow", {}).get("planned_c")
+                flow_summary["diagnostic_floor_degree_hours"] = solution[
+                    "absolute_degree_hours"
+                ]
+            solution = reference_plan
+            flow_summary.update(
+                status="reference_plan",
+                reason=f"Shared-flow solve returned {diagnosis.replace('_', ' ')}. Showing the reference-flow plan.",
+            )
+        elif reference_plan["status"] in valid:
+            comparison = {
+                "cost": reference_plan["cost"],
+                "comfort_degree_hours": reference_plan["comfort_degree_hours"],
+            }
+            water = solution.get("dhw", {})
+            water_ref = reference_plan.get("dhw", {})
+            same_water_service = all(
+                abs(water.get(key, 0) - water_ref.get(key, 0)) <= 0.01
+                for key in ("reserve_degree_hours", "unmet_draw_kwh")
+            )
+            if water and water_ref:
+                same_water_service &= (
+                    abs(
+                        water["predicted_temperature"][-1]
+                        - water_ref["predicted_temperature"][-1]
+                    )
+                    <= 0.25
+                )
+            if (
+                trained["ready"]
+                and solution["status"] == reference_plan["status"] == "optimal"
+                and abs(
+                    solution["comfort_degree_hours"]
+                    - reference_plan["comfort_degree_hours"]
+                )
+                <= 0.01
+                and same_water_service
+            ):
+                comparison["cost_difference"] = (
+                    reference_plan["cost"] - solution["cost"]
+                )
+            flow_summary["comparison"] = comparison
+    if flow_summary is not None:
+        solution["flow"] = flow_summary | solution.get("flow", {})
+        if flow is not None and "planned_c" not in solution["flow"]:
+            solution["flow"].update(
+                status="unavailable",
+                reason="The joint solve did not return a shared-flow schedule.",
+            )
+        elif (
+            flow is not None
+            and flow_summary["status"] != "reference_plan"
+            and solution["status"] in ("optimal", "feasible_limit")
+        ):
+            next_flow = next(
+                (
+                    (starts[i], target)
+                    for i, target in enumerate(solution["flow"]["planned_c"])
+                    if target is not None
+                ),
+                None,
+            )
+            if next_flow:
+                at, target = next_flow
+                solution["flow"]["next"] = {"at": at.isoformat(), "target_c": target}
+        elif flow is not None and solution["status"] == "absolute_minimum_unreachable":
+            solution["flow"].update(
+                status="diagnostic",
+                reason="The indoor temperature floor could not be met. Flow targets are diagnostic only.",
+            )
     if tank.get("enabled"):
         solution["dhw"] = tank_summary | solution.get("dhw", {})
         annotate_dhw(solution, starts, ends, settings.get("timezone", "Europe/London"))
     if solution.get("temperature"):
         tz = ZoneInfo(settings.get("timezone", "Europe/London"))
         next_starts = []
-        for index, zone in enumerate(zones):
+        for index, zone in enumerate(
+            zones if solution["status"] in ("optimal", "feasible_limit") else ()
+        ):
             active = [i for i, row in enumerate(solution["heat"]) if row[index] > 0.01]
             if active:
                 first = active[0]
@@ -671,9 +820,13 @@ def make_plan(client, states, settings, trained, observed, now):
             solution["explanation"] = (
                 "No heating is scheduled in this horizon. " + solution["explanation"]
             )
-        solution["electrical_kwh"] = sum(
-            sum(slot) / coeff * step / 60 for slot, coeff in zip(solution["heat"], cop)
-        )
+        if "space_electrical_kwh" in solution:
+            solution["electrical_kwh"] = solution["space_electrical_kwh"]
+        else:
+            solution["electrical_kwh"] = sum(
+                sum(slot) / coeff * step / 60
+                for slot, coeff in zip(solution["heat"], cop)
+            )
         if tank_model and solution["dhw"].get("heat"):
             solution["space_electrical_kwh"] = solution["electrical_kwh"]
             solution["dhw"]["electrical_kwh"] = sum(

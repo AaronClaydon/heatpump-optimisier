@@ -31,6 +31,8 @@ class Runtime:
         self.stopping = Event()
         self.worker = Thread(target=self.run, daemon=True)
         saved_settings = self.read("settings", initial)
+        if "flow" not in saved_settings and initial and "flow" in initial:
+            saved_settings = saved_settings | {"flow": initial["flow"]}
         disarmed = saved_settings.get("mode") == "automatic" and not self.automatic
         if disarmed:
             saved_settings = saved_settings | {"mode": "shadow"}
@@ -103,7 +105,7 @@ class Runtime:
         ]
         return json.dumps(
             [
-                "thermal-validation-v2",
+                "thermal-validation-v3",
                 settings.get("step_minutes", 30),
                 settings.get("room_fresh_minutes", 20),
                 settings.get("stale_minutes", 180),
@@ -136,6 +138,7 @@ class Runtime:
 
     def configure(self, settings):
         settings = validate(settings, automatic=self.automatic)
+        signature = self.signature(settings)
         with self.lock:
             if self.settings.get("mode") == "automatic" and self.journal.get("owned"):
                 from .control import reconcile_owned
@@ -153,7 +156,7 @@ class Runtime:
                         "Thermostat recovery is pending. " + recovery["reason"]
                     )
             self.write("settings", settings)
-            if self.signature(settings) != self.signature(self.settings):
+            if signature != self.signature(self.settings):
                 self.model = {}
                 self.observed = {}
                 self.training_attempt = None

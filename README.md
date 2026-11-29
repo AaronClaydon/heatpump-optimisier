@@ -46,6 +46,18 @@ Configure `hygiene_entity` if the controller exposes an active status and `prote
 
 If `./data` already contains saved settings, merge the `dhw` block from the local profile into the dashboard's advanced settings. An empty data directory loads it automatically.
 
+### Shared flow temperature
+
+Shadow and Assisted can include supply-temperature scenarios in the same solve as space heating and hot water. The FTC7 profile uses `climate.heatpump_controller_zone_1_flow_temp` as the reference for the shared supply. The second climate entity represents the same supply for planning purposes. At each interval the model chooses a single temperature for all active space-heating zones. Hot-water intervals and idle intervals have no space-heating flow target.
+
+The chart compares the selected programme with a reference-flow solve using the same building, weather, tariff, comfort and hot-water inputs. For weather compensation, configure `flow.weather_curve` with outdoor and supply pairs, such as `[[0, 40], [10, 30]]`, using the actual curve for your installation. Otherwise the app can estimate the curve from settled space-heating feed temperatures across enough distinct outdoor temperatures. Until that evidence exists, it labels the comparator as a fixed-temperature reference. Cost differences appear only when both solves meet the floor, have comparable comfort and hot-water service, and the building model is validated.
+
+Lower flow is modelled as using less electrical energy per unit of heat. Emitter and COP responses are estimates. At zero or negative tariffs the space-flow objective retains a small energy penalty to avoid heating just to consume electricity. Forecast bills still use the signed tariff. Native setpoint increments and configured limits restrict the candidates. The default compares sustained targets while transitions are unmeasured. Set both `flow.max_change_c_per_hour` and `flow.min_hold_minutes` to evaluate characterised transitions. The model reserves one interval for settling after a change. If an adaptive solve fails, the app uses a feasible reference plan when available. Infeasible trajectories are labelled as diagnostics and omit the next flow target.
+
+Set `flow.enabled` to `false` for ordinary fixed-flow planning. The mounted profile supplies the new section at startup if the saved settings have none.
+
+The FTC7 can run in weather compensation while the app evaluates these scenarios. Later commissioning of live flow control would use the FTC7's fixed-flow heating mode and one climate entity, with verified emitter limits and measured capacity and COP response. Shadow and Assisted produce recommendations; the app leaves configuration of the FTC7 mode to the operator. [FTC heating control modes](https://mitsubishi-les.pl/my-360/en/plyta-ftc/ftc-board/) · [ESPHome Ecodan configuration](https://github.com/gekkekoe/esphome-ecodan-hp/blob/main/asgard/ha-config.md)
+
 ### Thermostat control
 
 Shadow and Assisted show recommendations for the two thermostats and cylinder. The solver chooses thermal kW for each emitter. Predicting temperatures from previously delivered heat establishes forecast performance. Applying that power through a thermostat also requires evidence of its temperature step, switching thresholds, delay and delivered output for each combination of zone calls.

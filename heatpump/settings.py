@@ -53,9 +53,11 @@ def room_limits(room, when, timezone, occupied):
 
 def validate(settings, *, automatic=False):
     from .dhw import validate_dhw
+    from .flow import validate_flow
 
     ZoneInfo(settings.get("timezone", "Europe/London"))
     bounded(settings, "plan_minutes", 1, 1440, 60)
+    bounded(settings, "solver_seconds", 0.5, 120, 5)
     bounded(settings, "measure_minutes", 1, 60, 5)
     bounded(settings, "train_hours", 1, 168, 24)
     bounded(settings, "history_days", 1, 60, 21)
@@ -189,6 +191,12 @@ def validate(settings, *, automatic=False):
             if key in band:
                 bounded(band, key, -100, 100, None)
     validate_dhw(settings.get("dhw", {}))
+    flow = settings.get("flow", {})
+    validate_flow(flow)
+    if flow.get("enabled") and flow["reference_entity"] in climates:
+        raise ValueError(
+            "Use the supply-temperature climate entity, separate from room thermostats"
+        )
     return settings
 
 

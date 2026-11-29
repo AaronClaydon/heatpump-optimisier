@@ -37,6 +37,16 @@
       {"start":"22:00", "end":"00:00", "band":"cheap"}
     ]
   },
+  "flow": {
+    "enabled": true,
+    "reference_entity": "climate.heatpump_controller_zone_1_flow_temp",
+    "mode_entity": "select.heatpump_controller_selected_operating_mode",
+    "offsets_c": [
+      -2,
+      0,
+      2
+    ]
+  },
   "dhw": {
     "enabled": true,
     "temperature_entity": "sensor.heatpump_controller_dhw_current_temp",

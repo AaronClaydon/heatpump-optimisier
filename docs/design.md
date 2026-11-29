@@ -20,7 +20,11 @@ Calculate thermal power from flow and feed/return delta. Classify space heat, DH
 2. Fit and validate thermal models and publish a rolling shadow plan. Graph room and zone trajectories, compare matched baseline cost and comfort, report gaps and provide editable comfort settings.
 3. Exercise the live plan read-only across mild and cold conditions. Verify demand status against the hardware, cross-check capacity and dwell assumptions and test failures with simulated equipment.
 4. Permit setpoint control only by explicit opt-in after validating predictions and installations. Require actuator mapping, safe conventional settings, observed state, override and conflict detection, bounded setpoints and proven thermostat autonomy on loss of communication. Shadow must never emit thermostat writes.
-5. Exercise the joint space-heating and DHW schedule in Shadow. Preserve the existing FTC7 and Home Assistant hot-water programmes. Treat future equipment control and flow-temperature adjustments as separate commissioning stages.
+5. Exercise the joint space-heating and DHW schedule in Shadow. Preserve the existing FTC7 and Home Assistant hot-water programmes. Evaluate shared flow-temperature scenarios in Shadow. Commission any equipment changes separately.
+
+## Shared flow temperature
+
+The reference installation exposes a single space-heating supply through two flow climate entities. Model one flow selection per slot and apply it to every active emitter. The solver caps each emitter's delivery using a water-to-room temperature difference and estimates the COP impact of temperature lift. Current control mode and flow target are read as telemetry. The comparator uses the same MPC with a fixed reference trajectory. The trajectory comes from a configured weather curve, an estimate from settled heating observations, or a labelled constant reference when the curve is unknown. Device increments bound the candidates. The default holds a single target or follows the reference schedule. Optional characterised changes carry rate and hold constraints and reserve a settling interval. Calibrate the emitter and efficiency response before adding an authorised flow actuator.
 
 ## Domestic hot water
 

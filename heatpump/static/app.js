@@ -33,10 +33,11 @@ function timeLabel(value) {
     hour: "2-digit", minute: "2-digit", timeZoneName: "short"}).format(new Date(value));
 }
 
-function graph(title, timeline, series, unit, stepped = false) {
+function graph(title, timeline, series, unit, stepped = false, note) {
   if (!timeline?.length || !series.some((line) => line.values.some(Number.isFinite))) return;
   const section = element("section", undefined, $("#charts"));
   element("h2", title, section);
+  if (note) element("p", note, section);
   const canvas = element("canvas", undefined, section);
   canvas.setAttribute("role", "img");
   canvas.setAttribute("aria-label", title + " over the upcoming planning horizon");
@@ -86,7 +87,11 @@ function draw(canvas, times, series, unit, stepped) {
     let previous;
     ctx.beginPath();
     line.values.forEach((v, i) => {
-      if (!Number.isFinite(v)) { previous = undefined; return; }
+      if (!Number.isFinite(v)) {
+        if (stepped && previous !== undefined) ctx.lineTo(x(i), y(previous));
+        previous = undefined;
+        return;
+      }
       if (previous === undefined) ctx.moveTo(x(i), y(v));
       else {
         if (stepped) ctx.lineTo(x(i), y(previous));
@@ -109,6 +114,7 @@ function renderStatus() {
   const energy = status.energy || {};
   const cost = status.cost;
   const hotWater = status.dhw;
+  const flow = status.flow;
   const combined = status.baseline_scope === "space_only";
   const date = new Intl.DateTimeFormat("en-CA", {timeZone: snapshot.settings.timezone || "Europe/London"});
   const today = date.format(new Date());
@@ -120,13 +126,20 @@ function renderStatus() {
   const totals = [];
   if (Number.isFinite(cost)) {
     totals.push([combined ? "Combined plan cost" : "Plan cost", format(cost, " GBP")],
-      [combined ? "Space-only baseline cost" : "Baseline cost", format(status.baseline?.cost, " GBP")],
+      [combined ? "Conventional space-only baseline cost" : "Conventional thermostat baseline cost", format(status.baseline?.cost, " GBP")],
       ["Plan comfort shortfall", format(status.comfort_degree_hours, " °C·h")],
       ["Baseline comfort shortfall", format(status.baseline?.comfort_degree_hours, " °C·h")]);
-    if (!combined && Number.isFinite(status.baseline?.cost) &&
+    if (!flow && !combined && Number.isFinite(status.baseline?.cost) &&
         status.comfort_degree_hours <= status.baseline.comfort_degree_hours + .01 &&
         status.status !== "absolute_minimum_unreachable") {
       totals.push(["Modelled cost difference", format(status.baseline.cost - cost, " GBP")]);
+    }
+  }
+  if (flow?.comparison) {
+    totals.push([flow.reference_source + " MPC cost", format(flow.comparison.cost, " GBP")],
+      ["Reference MPC comfort shortfall", format(flow.comparison.comfort_degree_hours, " °C·h")]);
+    if (Number.isFinite(flow.comparison.cost_difference)) {
+      totals.push(["Modelled cost difference at matched comfort", format(flow.comparison.cost_difference, " GBP")]);
     }
   }
   totals.push(["Thermal output", format(energy.thermal_kw, " kW")],
@@ -145,6 +158,18 @@ function renderStatus() {
   $("#charts").replaceChildren();
   graph("Electricity price", status.time_start, [{name: "GBP/kWh", values: status.prices || []}], "£", true);
   graph("Outdoor forecast", status.time_start, [{name: "Outdoor temperature", values: status.outdoor || []}], "°C");
+  if (flow?.planned_c?.some(Number.isFinite) || flow?.diagnostic_c?.some(Number.isFinite)) {
+    const times = [...status.time_start, status.times.at(-1)];
+    const series = [
+      {name: flow.status === "diagnostic" ? "Diagnostic flow" : "Modelled flow plan", values: [...(flow.planned_c || []), null]},
+      {name: flow.reference_source || "Fixed reference",
+        values: [...(flow.reference_schedule_c || status.time_start.map(() => flow.reference_c)), null]},
+    ];
+    if (flow.diagnostic_c) series.push({name: "Infeasible flow scenario", values: [...flow.diagnostic_c, null]});
+    const shortfall = flow.diagnostic_floor_degree_hours ?? (flow.status === "diagnostic" ? status.absolute_degree_hours : null);
+    graph("Shared space-heating flow", times, series, "°C", true,
+      Number.isFinite(shortfall) ? `Infeasible scenario · minimum temperature shortfall ${format(shortfall, " °C·h")}` : undefined);
+  }
   $("#hot-water").hidden = !snapshot.settings.dhw?.enabled || !hotWater;
   if (hotWater && snapshot.settings.dhw?.enabled) {
     $("#hot-water-plan").textContent = hotWater.reason || "Waiting for a cylinder plan.";
@@ -245,6 +270,12 @@ function renderStatus() {
     ["Compressor frequency", format(energy.compressor_frequency, " Hz", 0)],
     ["Thermal energy price", format(energy.thermal_energy_price, " GBP/kWh")],
     ["Flow / return", format(energy.flow_temp, " °C") + " / " + format(energy.return_temp, " °C")],
+    ...(flow ? [
+      ["Flow control mode", flow.mode],
+      ["Shared flow reference", format(flow.reference_c, " °C", 1)],
+      ["Next modelled flow target", flow.next ? `${format(flow.next.target_c, " °C", 1)} · ${timeLabel(flow.next.at)}` : null],
+      ["Flow assumptions", flow.reason],
+    ] : []),
     ["Absolute minimum shortfall", format(status.absolute_degree_hours, " °C·h")],
     ["Logged tariff shares", Object.entries(daily?.tariff_kwh || {}).map(([name, value]) =>
       name + " " + format(100 * value / sum(daily.tariff_kwh), "%", 0)).join(", ") || null],

@@ -37,6 +37,7 @@ def plan(
     allow_floor_relaxation=False,
     dhw=None,
     reserved_slots=None,
+    flow=None,
 ) -> dict[str, Any]:
     """Plan zone heat dispatch. Bounds are (horizon, zones); temperatures follow each step."""
     T0 = np.asarray(temps, dtype=float).reshape(-1)
@@ -103,11 +104,39 @@ def plan(
                 "weights must be nonnegative per zone or have shape (horizon, zones)"
             )
     dt = step_minutes / 60
+    dispatch_caps = caps
+    flow_count = 0
+    if flow is not None:
+        flow_targets = np.asarray(flow["targets_c"], dtype=float)
+        flow_caps = np.asarray(flow["zone_kw"], dtype=float)
+        flow_cops = np.asarray(flow["cop"], dtype=float)
+        if flow_targets.ndim == 1:
+            flow_targets = np.tile(flow_targets, (h, 1))
+        if flow_caps.ndim == 2:
+            flow_caps = np.tile(flow_caps, (h, 1, 1))
+        flow_count = flow_targets.shape[-1]
+        if (
+            flow_targets.shape != (h, flow_count)
+            or flow_count < 1
+            or flow_caps.shape != (h, flow_count, z)
+            or flow_cops.shape != (h, flow_count)
+            or not all(
+                np.isfinite(values).all()
+                for values in (flow_targets, flow_caps, flow_cops)
+            )
+            or np.any(flow_caps < 0)
+            or np.any(flow_cops <= 0)
+        ):
+            raise ValueError("Invalid shared flow scenarios")
+        dispatch_caps = flow_caps.max(axis=(0, 1))
+    flow_changes = flow is not None and "max_step_c" in flow
     # Variable blocks: temperatures, heat, emitter state, on, starts, stops,
     # comfort slacks, and absolute-floor slack (disabled for the hard solve).
     base_nvar = 9 * h * z
     dhw_nvar = 5 * h if dhw is not None else 0
-    nvar = base_nvar + dhw_nvar
+    flow_base = base_nvar + dhw_nvar
+    flow_end = flow_base + h * flow_count * (1 + z)
+    nvar = flow_end + (h if flow_changes else 0)
     (
         temperature_index,
         heat_index,
@@ -121,7 +150,7 @@ def plan(
     ) = np.arange(base_nvar).reshape(9, h, z)
     if dhw is not None:
         dhw_temperature, dhw_heat, dhw_active, dhw_shortfall, dhw_unmet = np.arange(
-            base_nvar, nvar
+            base_nvar, flow_base
         ).reshape(5, h)
         dhw_current = float(dhw["current"])
         dhw_target = float(dhw["target"])
@@ -174,6 +203,24 @@ def plan(
     integrality = np.zeros(nvar, dtype=int)
     lb = np.full(nvar, -np.inf)
     ub = np.full(nvar, np.inf)
+    if flow is not None:
+        choice_end = flow_base + h * flow_count
+        flow_on = np.arange(flow_base, choice_end).reshape(h, flow_count)
+        flow_heat = np.arange(choice_end, flow_end).reshape(h, flow_count, z)
+        lb[flow_on] = 0
+        ub[flow_on] = 1
+        integrality[flow_on] = 1
+        lb[flow_heat] = 0
+        ub[flow_heat] = flow_caps
+        # Signed tariffs still determine the reported bill. A nominal energy
+        # charge at nonpositive prices avoids optimizing for wasted heat.
+        c[flow_heat] = (np.where(prices > 0, prices, 0.001)[:, None] * dt / flow_cops)[
+            :, :, None
+        ]
+        if flow_changes:
+            changing = np.arange(flow_end, nvar)
+            lb[changing], ub[changing], integrality[changing] = 0, 1, 1
+            c[changing] = cycle_penalty
     if dhw is not None:
         for t in range(h):
             # An initially hotter cylinder is valid (for example after hygiene); it
@@ -203,14 +250,14 @@ def plan(
             lb[temperature_index[t, j]] = -50
             ub[temperature_index[t, j]] = 100
             lb[heat_index[t, j]] = 0
-            ub[heat_index[t, j]] = min(float(caps[j]), float(plant_kw))
+            ub[heat_index[t, j]] = min(float(dispatch_caps[j]), float(plant_kw))
             lb[storage_index[t, j]] = 0
-            ub[storage_index[t, j]] = max(float(caps[j]), float(stored[j]))
+            ub[storage_index[t, j]] = max(float(dispatch_caps[j]), float(stored[j]))
             for index in (demand_index, start_index, stop_index):
                 lb[index[t, j]] = 0
                 ub[index[t, j]] = 1
                 integrality[index[t, j]] = 1
-            if caps[j] <= 0 or plant_kw <= 0:
+            if dispatch_caps[j] <= 0 or plant_kw <= 0:
                 ub[demand_index[t, j]] = 0
             lb[cold_slack_index[t, j]] = 0
             ub[hot_slack_index[t, j]] = np.inf
@@ -224,7 +271,8 @@ def plan(
                 c[cold_slack_index[t, j]] = c[hot_slack_index[t, j]] = (
                     comfort_weight * dt * float(terminal_weight)
                 )
-            c[heat_index[t, j]] = prices[t] / cops[t] * dt
+            if flow is None:
+                c[heat_index[t, j]] = prices[t] / cops[t] * dt
             c[start_index[t, j]] = float(cycle_penalty)
             c[floor_slack_index[t, j]] = 1_000_000.0 * dt
     A = []
@@ -276,8 +324,11 @@ def plan(
                 else:
                     rhs -= coeff * T0[j]
             row(d, rhs, rhs)
-            qmin = min(float(min_heat_kw), float(caps[j]))
-            row({heat_index[t, j]: 1, demand_index[t, j]: -float(caps[j])}, upper=0)
+            qmin = min(float(min_heat_kw), float(dispatch_caps[j]))
+            row(
+                {heat_index[t, j]: 1, demand_index[t, j]: -float(dispatch_caps[j])},
+                upper=0,
+            )
             qmin_row = {heat_index[t, j]: 1, demand_index[t, j]: -qmin}
             if dhw is not None:
                 # The thermostat and dwell state may stay on while the valve
@@ -298,12 +349,51 @@ def plan(
         if dhw is not None:
             plant_row[dhw_heat[t]] = 1
         row(plant_row, upper=0.0 if reserved[t] else float(plant_kw))
+        if flow is not None:
+            # One plant-level choice governs both emitters in the interval.
+            row({index: 1 for index in flow_on[t]}, 1, 1)
+            if t and flow.get("sustained"):
+                for k in range(flow_count):
+                    row({flow_on[t, k]: 1, flow_on[0, k]: -1}, 0, 0)
+            if flow_changes:
+                limit = flow["max_step_c"]
+                difference = dict(zip(flow_on[t], flow_targets[t]))
+                initial = flow["initial_c"] if t == 0 else 0
+                if t:
+                    difference.update(zip(flow_on[t - 1], -flow_targets[t - 1]))
+                row(difference | {changing[t]: -limit}, upper=initial)
+                row(difference | {changing[t]: limit}, lower=initial)
+                hold_start = max(0, t + 1 - flow["hold_steps"])
+                row({index: 1 for index in changing[hold_start : t + 1]}, upper=1)
+                # Reserve a planning interval for the water to reach the new target.
+                row(
+                    {heat_index[t, j]: 1 for j in range(z)} | {changing[t]: plant_kw},
+                    upper=plant_kw,
+                )
+                if reserved[t]:
+                    ub[changing[t]] = 0
+                if dhw is not None:
+                    row({changing[t]: 1, dhw_active[t]: 1}, upper=1)
+            for j in range(z):
+                row(
+                    {
+                        heat_index[t, j]: 1,
+                        **{index: -1 for index in flow_heat[t, :, j]},
+                    },
+                    0,
+                    0,
+                )
+                for k in range(flow_count):
+                    row(
+                        {flow_heat[t, k, j]: 1, flow_on[t, k]: -flow_caps[t, k, j]},
+                        upper=0,
+                    )
         if dhw is not None:
             qmin_dhw = min(float(min_heat_kw), dhw_kw)
             for j in range(z):
                 row(
-                    {heat_index[t, j]: 1, dhw_active[t]: float(caps[j])},
-                    upper=float(caps[j]),
+                    {heat_index[t, j]: 1, dhw_active[t]: float(dispatch_caps[j])},
+                    upper=float(dispatch_caps[j]),
                 )
             row({dhw_heat[t]: 1, dhw_active[t]: -dhw_kw}, upper=0)
             row({dhw_heat[t]: 1, dhw_active[t]: -qmin_dhw}, lower=0)
@@ -510,6 +600,28 @@ def plan(
     heat = res.x[heat_index]
     demand = res.x[demand_index] > 0.5
     space_cost, comfort = metrics(temp, heat, demand)
+    flow_result = {}
+    if flow is not None:
+        by_target = np.maximum(0, res.x[flow_heat]).sum(axis=2)
+        electrical_by_slot = (by_target / flow_cops).sum(axis=1) * dt
+        space_cost = float(electrical_by_slot @ prices)
+        space_active = by_target.sum(axis=1) > 1e-6
+        if dhw is not None:
+            space_active &= res.x[dhw_active] < 0.5
+        schedule = [
+            float(targets[np.argmax(choice)])
+            for targets, choice in zip(flow_targets, res.x[flow_on])
+        ]
+        flow_result = {
+            "flow": {
+                "planned_c": [
+                    value if active else None
+                    for value, active in zip(schedule, space_active)
+                ],
+                "schedule_c": schedule,
+            },
+            "space_electrical_kwh": float(electrical_by_slot.sum()),
+        }
     dhw_cost = (
         float(np.sum(res.x[dhw_heat] * prices / dhw_cop) * dt)
         if dhw is not None
@@ -547,6 +659,7 @@ def plan(
         },
         "explanation": summary,
         "solver_message": str(res.message),
+        **flow_result,
         **({"baseline_scope": "space_only"} if dhw is not None else {}),
         **(
             {
