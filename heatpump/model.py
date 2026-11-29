@@ -125,6 +125,8 @@ def fit(
             np.linspace(0.55, 0.995, 20) if underfloor else np.linspace(0.02, 0.65, 20)
         )
         retention_grid = retention_ref**dt_scale
+        default_loss = 0.025 * dt_scale
+        default_gain = (0.08 if underfloor else 0.12) * dt_scale
         # Per-step bounds scale with interval duration. The passive terms are
         # subsequently projected together, preserving a nonnegative self term.
         upper = np.array(
@@ -167,9 +169,28 @@ def fit(
             ):
                 continue
             x, y = np.asarray(rows_x), np.asarray(ys)
-            beta = _bound_passive_coefficients(_bounded_fit(x, y, upper), zones)
-            if not full_holdout and min(beta[0], beta[-2]) <= 1e-4 * dt_scale:
-                continue
+            fit_x, fit_y = x, y
+            minimum = np.zeros(x.shape[1])
+            if not full_holdout:
+                # A partial day cannot reliably separate weather losses from
+                # background heat, or identify emitter output from a few
+                # calls. Shrink those two coefficients towards their priors
+                # rather than swapping the entire model for a default when
+                # a small change in sampling puts an estimate on its bound.
+                prior = np.zeros((2, x.shape[1]))
+                prior[0, 0] = max(1.0, float(np.median(np.abs(x[:, 0])))) * np.sqrt(2)
+                prior[1, -2] = max(1.0, float(np.max(x[:, -2]))) * np.sqrt(6)
+                fit_x = np.vstack((x, prior))
+                fit_y = np.r_[
+                    y, prior[0, 0] * default_loss, prior[1, -2] * default_gain
+                ]
+                # Background gains can make a partial day look loss-free.
+                # Keep a conservative positive loss until it can be validated.
+                minimum[0] = default_loss * 0.15
+            beta = _bound_passive_coefficients(
+                minimum + _bounded_fit(fit_x, fit_y - fit_x @ minimum, upper - minimum),
+                zones,
+            )
             err = float(np.mean((x @ beta - y) ** 2))
             if best is None or err < best[0]:
                 best = (err, retention, beta, len(ys))
@@ -177,8 +198,8 @@ def fit(
             # Conservative 30-minute response priors, duration-scaled for the
             # requested sample interval; these are shadow-plan fallbacks only.
             model = ZoneModel(
-                0.025 * dt_scale,
-                0.08 * dt_scale if underfloor else 0.12 * dt_scale,
+                default_loss,
+                default_gain,
                 (0.74 if underfloor else 0.30) ** dt_scale,
                 tuple(0.0 for _ in range(zones)),
                 0.0,

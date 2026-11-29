@@ -4,7 +4,7 @@ from heatpump.providers import (
     energy,
     forecast_grid,
     number,
-    peak_tariff_windows,
+    tariff_windows,
     tariffs,
     timestamp,
 )
@@ -264,18 +264,28 @@ def test_history_keeps_full_states_and_attribute_only_updates():
     ]
 
 
-def test_peak_windows_keep_exact_boundaries_and_both_dst_folds():
-    span = peak_tariff_windows(
+def test_tariff_windows_keep_exact_boundaries_and_both_dst_folds():
+    span = tariff_windows(
         "2026-11-29T15:39:20Z",
         "2026-11-29T19:09:20Z",
-        [{"start": "16:00", "end": "19:00", "band": "peak"}],
+        [
+            {"start": "13:00", "end": "16:00", "band": "cheap"},
+            {"start": "16:00", "end": "19:00", "band": "peak"},
+            {"start": "19:00", "end": "22:00", "band": "standard"},
+        ],
         "Europe/London",
     )
-    assert span == [(timestamp("2026-11-29T16:00Z"), timestamp("2026-11-29T19:00Z"))]
-    span = peak_tariff_windows(
+    assert span == [
+        (timestamp("2026-11-29T15:39:20Z"), timestamp("2026-11-29T16:00Z"), "cheap"),
+        (timestamp("2026-11-29T16:00Z"), timestamp("2026-11-29T19:00Z"), "peak"),
+        (timestamp("2026-11-29T19:00Z"), timestamp("2026-11-29T19:09:20Z"), "standard"),
+    ]
+    span = tariff_windows(
         "2026-10-24T23:39Z",
         "2026-10-25T03:09Z",
         [{"start": "01:00", "end": "02:00", "band": "peak"}],
         "Europe/London",
     )
-    assert span == [(timestamp("2026-10-25T00:00Z"), timestamp("2026-10-25T02:00Z"))]
+    assert span == [
+        (timestamp("2026-10-25T00:00Z"), timestamp("2026-10-25T02:00Z"), "peak")
+    ]

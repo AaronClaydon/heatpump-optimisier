@@ -26,7 +26,7 @@ from .flow import (
 )
 from .model import ZoneModel, fit, training_split
 from .mpc import plan
-from .providers import energy, forecast_grid, peak_tariff_windows, tariffs, timestamp
+from .providers import energy, forecast_grid, tariff_windows, tariffs, timestamp
 from .settings import clock, room_limits, sensor_temperature
 from .temperatures import room_age_limit, zone_temperatures
 from .ventilation import excluded_intervals
@@ -207,6 +207,12 @@ def propagate_storage(bounds, retention, heat, limit_kw):
 def fit_history(history, start, now, settings, *, local_snapshots=()):
     minutes = settings.get("step_minutes", 30)
     step = timedelta(minutes=minutes)
+    if now - start >= step:
+        # Keep resampling boundaries fixed across retrains. Restarting the
+        # app a few minutes later must not redefine every historical slot.
+        start = timestamp(start)
+        hour = start.replace(minute=0, second=0, microsecond=0)
+        start = hour + ceil((start - hour) / step) * step
     substeps = minutes // 5
     sample = timedelta(minutes=5)
     zones = settings["zones"]
@@ -520,6 +526,10 @@ def annotate_dhw(solution, starts, ends, timezone):
         tank["reason"] = (
             "No discretionary cylinder heating is scheduled in this horizon."
         )
+    if tank.get("coasting_through_peak"):
+        tank["reason"] += (
+            " The cylinder is forecast to stay above its reserve through the current peak tariff."
+        )
     if tank.get("reserve_degree_hours", 0) > 0.01:
         tank["reason"] += (
             f" Predicted cylinder reserve shortfall {tank['reserve_degree_hours']:.1f} °C·h."
@@ -637,6 +647,24 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
             "status": "learning",
             "explanation": "Waiting for a training history or a cold-start fit.",
         }
+    windows = tariff_windows(
+        starts[0],
+        ends[-1],
+        config.get("tariff_schedule", []),
+        settings.get("timezone", "Europe/London"),
+    )
+    result["tariff_windows"] = [
+        {"start": start.isoformat(), "end": end.isoformat(), "band": band}
+        for start, end, band in windows
+    ]
+    peak_windows = [(start, end) for start, end, band in windows if band == "peak"]
+    peak_minutes = [
+        [
+            max(0.0, (min(end, slot_end) - max(start, slot_start)).total_seconds() / 60)
+            for slot_start, slot_end in zip(starts, ends)
+        ]
+        for start, end in peak_windows
+    ]
     tank_model, tank_summary = prepare_cylinder(
         result.get("dhw"),
         tank,
@@ -647,6 +675,8 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
         settings.get("timezone", "Europe/London"),
         settings.get("plant_kw", 5),
         result["mode"],
+        peak_windows=peak_windows,
+        prices=prices,
     )
     reserved = None
     if tank_model is None:
@@ -752,6 +782,9 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
         "weights": weights,
         "allow_floor_relaxation": True,
         "reserved_slots": reserved,
+        "space_peak_fraction": [sum(minutes) / step for minutes in zip(*peak_minutes)]
+        if peak_minutes
+        else None,
         "dhw": tank_model,
         "on_off": binary_calls,
     }
@@ -766,9 +799,20 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
             time_limit=budget - flow_budget,
         )
         valid = ("optimal", "feasible_limit")
-        if solution["status"] not in valid and (
-            reference_plan["status"] in valid
-            or (not solution.get("temperature") and reference_plan.get("temperature"))
+        reference_avoids_peak = (
+            solution.get("peak_space_needed")
+            and reference_plan["status"] in valid
+            and not reference_plan.get("peak_space_needed")
+        )
+        if reference_avoids_peak or (
+            solution["status"] not in valid
+            and (
+                reference_plan["status"] in valid
+                or (
+                    not solution.get("temperature")
+                    and reference_plan.get("temperature")
+                )
+            )
         ):
             diagnosis = solution["status"]
             if diagnosis == "absolute_minimum_unreachable":
@@ -780,7 +824,11 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
             flow_summary.update(
                 status="reference_plan",
                 used_reference_schedule=True,
-                reason=f"Shared-flow solve returned {diagnosis.replace('_', ' ')}. Showing the reference-flow plan.",
+                reason=(
+                    "The reference-flow plan avoids peak space heating."
+                    if reference_avoids_peak
+                    else f"Shared-flow solve returned {diagnosis.replace('_', ' ')}. Showing the reference-flow plan."
+                ),
             )
         elif reference_plan["status"] in valid:
             comparison = {
@@ -853,16 +901,7 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
     if solution.get("temperature"):
         tz = ZoneInfo(settings.get("timezone", "Europe/London"))
         peak_periods = []
-        for start, end in peak_tariff_windows(
-            starts[0], ends[-1], config.get("tariff_schedule", []), tz.key
-        ):
-            minutes = [
-                max(
-                    0.0,
-                    (min(end, slot_end) - max(start, slot_start)).total_seconds() / 60,
-                )
-                for slot_start, slot_end in zip(starts, ends)
-            ]
+        for (start, end), minutes in zip(peak_windows, peak_minutes):
             peak_periods.append(
                 {
                     "start": start.isoformat(),
@@ -886,6 +925,22 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
             )
         if peak_periods:
             solution["peak_periods"] = peak_periods
+            if any(
+                minutes > 0
+                for period in peak_periods
+                for minutes in period["zone_minutes"]
+            ):
+                if solution["status"] == "absolute_minimum_unreachable":
+                    peak_note = "The diagnostic tests peak heating because the forecast cannot hold the room minimums."
+                elif solution.get("peak_space_needed"):
+                    peak_note = "Peak space heating is needed to hold the absolute room minimums."
+                else:
+                    peak_note = (
+                        "An existing minimum heating run overlaps the peak tariff."
+                    )
+            else:
+                peak_note = "Space heating is paused during the peak tariff."
+            solution["explanation"] = peak_note + " " + solution["explanation"]
         if solution["status"] == "absolute_minimum_unreachable":
             solution["floor_shortfall_by_zone"] = []
             for index, zone in enumerate(zones):

@@ -29,6 +29,14 @@ def test_high_flow_recovers_when_low_flow_cannot_deliver_enough():
     assert result["comfort_degree_hours"] == pytest.approx(0)
 
 
+def test_emergency_peak_heat_uses_flow_dependent_cop():
+    result = call(flow=options(), space_peak_fraction=[1, 0], absolute=[18])
+    assert result["status"] == "optimal"
+    assert result["peak_space_needed"]
+    assert result["flow"]["planned_c"][0] == 32
+    assert result["heat"][0][0] == pytest.approx(1.625, abs=1e-5)
+
+
 def test_two_zones_cannot_draw_from_different_flow_targets():
     result = call(
         flow=options([[3, 2], [2, 5]]),

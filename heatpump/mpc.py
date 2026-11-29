@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+from time import monotonic
 from typing import Any
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import lil_matrix
+from scipy.sparse import csr_matrix, lil_matrix
+
+from .model import advance
 
 
 def plan(
@@ -37,6 +40,7 @@ def plan(
     allow_floor_relaxation=False,
     dhw=None,
     reserved_slots=None,
+    space_peak_fraction=None,
     flow=None,
     on_off=False,
 ) -> dict[str, Any]:
@@ -54,6 +58,15 @@ def plan(
     )
     if reserved.shape != (h,):
         raise ValueError("reserved_slots must have one value per step")
+    peak_fraction = (
+        np.zeros(h)
+        if space_peak_fraction is None
+        else np.asarray(space_peak_fraction, dtype=float)
+    )
+    if peak_fraction.shape != (h,) or not np.all(
+        (0 <= peak_fraction) & (peak_fraction <= 1)
+    ):
+        raise ValueError("space_peak_fraction must be between zero and one per step")
 
     def series(x, name):
         a = np.asarray(x, dtype=float)
@@ -168,9 +181,16 @@ def plan(
         dhw_kw = float(dhw["kw"])
         dhw_cop = series(dhw.get("cop", cops), "dhw cop")
         dhw_blocked = np.array(dhw.get("blocked", np.zeros(h)), dtype=bool, copy=True)
+        dhw_avoid_starts = np.asarray(
+            dhw.get("avoid_peak_starts", np.zeros(h)), dtype=bool
+        )
         dhw_active_now = bool(dhw.get("active", False))
-        if dhw_draw.shape != (h,) or dhw_blocked.shape != (h,):
-            raise ValueError("dhw draw_kwh and blocked must have one value per step")
+        if any(
+            values.shape != (h,) for values in (dhw_draw, dhw_blocked, dhw_avoid_starts)
+        ):
+            raise ValueError(
+                "DHW draws, blocked periods and peak flags must have one value per step"
+            )
         if (
             not np.all(np.isfinite(dhw_draw))
             or not all(
@@ -423,6 +443,11 @@ def plan(
             row({dhw_heat[t]: 1, dhw_active[t]: -qmin_dhw}, lower=0)
             if reserved[t] or (t == 0 and dhw.get("request_blocked_first")):
                 ub[dhw_active[t]] = 0
+            if dhw_avoid_starts[t]:
+                if t:
+                    row({dhw_active[t]: 1, dhw_active[t - 1]: -1}, upper=0)
+                elif not dhw_active_now:
+                    ub[dhw_active[t]] = 0
             if t == 0 and dhw_active_now and not reserved[t]:
                 lb[dhw_active[t]] = ub[dhw_active[t]] = 1
             rhs = dhw_loss * dhw_ambient - dhw_draw[t] / dhw_capacity
@@ -484,7 +509,20 @@ def plan(
         )
     if np.any(age < 0) or np.any(on_dwell < 0) or np.any(off_dwell < 0):
         raise ValueError("dwell times and elapsed must be nonnegative")
+    peak_demand = []
+    locked_heat = np.zeros((h, z))
     for j in range(z):
+        dwell = on_dwell[j] if init[j] else off_dwell[j]
+        locked = min(h, int(math.ceil(max(0.0, dwell - age[j]) / step_minutes)))
+        # An existing minimum run may finish. A new run cannot start or
+        # extend into blocked space-heating slots to meet comfort targets.
+        for t in range(locked, h):
+            if peak_fraction[t] and ub[demand_index[t, j]] > 0:
+                peak_demand.append(demand_index[t, j])
+        for t in range(locked):
+            ub[demand_index[t, j]] = lb[demand_index[t, j]] = int(init[j])
+            if init[j] and not reserved[t]:
+                locked_heat[t, j] = min(dispatch_caps[j], plant_kw)
         for t in range(h):
             d = {demand_index[t, j]: 1, start_index[t, j]: -1, stop_index[t, j]: 1}
             if t:
@@ -492,15 +530,6 @@ def plan(
             row(d, float(init[j]) if t == 0 else 0, float(init[j]) if t == 0 else 0)
             # A switch cannot both start and stop in one interval.
             row({start_index[t, j]: 1, stop_index[t, j]: 1}, upper=1)
-            if t == 0 and age[j] < (on_dwell[j] if init[j] else off_dwell[j]):
-                force = int(init[j])
-                remaining = max(
-                    0.0, float(on_dwell[j] if init[j] else off_dwell[j]) - age[j]
-                )
-                locked = min(h, int(math.ceil(remaining / step_minutes)))
-                for forced_t in range(locked):
-                    ub[demand_index[forced_t, j]] = force
-                    lb[demand_index[forced_t, j]] = force
             for transition_index, dwell, onval in (
                 (start_index, on_dwell[j], 1),
                 (stop_index, off_dwell[j], 0),
@@ -533,27 +562,96 @@ def plan(
         for k, v in r.items():
             mat[i, k] = v
     constraints = LinearConstraint(mat.tocsr(), L, U)
+    if peak_demand:
+        # Do not buy a peak-free plan by overheating before the peak. Allow
+        # warmth already in the emitters and unavoidable minimum-run heat.
+        coasting, emitter = T0, stored
+        for t in range(np.flatnonzero(peak_fraction)[-1] + 1):
+            coasting, emitter = advance(
+                models, coasting, emitter, out[t], locked_heat[t], sun[t]
+            )
+            ub[hot_slack_index[t]] = np.maximum(
+                0, np.maximum(coasting, amin[t]) - hi[t]
+            )
+    peak_free_ub = ub.copy()
+    peak_free_ub[peak_demand] = 0
     hard_budget = float(time_limit) * (0.75 if allow_floor_relaxation else 1.0)
+    deadline = monotonic() + float(time_limit)
     res = milp(
         c,
         integrality=integrality,
-        bounds=Bounds(lb, ub),
+        bounds=Bounds(lb, peak_free_ub),
         constraints=constraints,
         options={"time_limit": hard_budget},
     )
+    peak_needed = res.status == 2 and bool(peak_demand)
+    peak_limited = False
+    if peak_needed:
+        # If preheating cannot maintain the room floors, use the least peak
+        # electricity that can maintain them. Then optimise cost/comfort
+        # within that peak budget, retaining the first feasible incumbent.
+        peak_energy = np.zeros(nvar)
+        if flow is None:
+            peak_energy[heat_index] = (peak_fraction * dt / cops)[:, None]
+        else:
+            peak_energy[flow_heat] = (peak_fraction[:, None] * dt / flow_cops)[
+                :, :, None
+            ]
+        res = milp(
+            peak_energy,
+            integrality=integrality,
+            bounds=Bounds(lb, ub),
+            constraints=constraints,
+            options={"time_limit": max(0.001, (deadline - monotonic()) * 0.65)},
+        )
+        if res.x is not None:
+            peak_limited = res.status != 0
+            peak_budget = LinearConstraint(
+                csr_matrix(peak_energy.reshape(1, -1)),
+                ub=float(peak_energy @ res.x) + 1e-6,
+            )
+            if deadline > monotonic():
+                refined = milp(
+                    c,
+                    integrality=integrality,
+                    bounds=Bounds(lb, ub),
+                    constraints=(constraints, peak_budget),
+                    options={"time_limit": max(0.001, deadline - monotonic())},
+                )
+                if refined.x is not None:
+                    res = refined
+                else:
+                    peak_limited = True
+            else:
+                peak_limited = True
     floor_relaxed = False
     if res.status == 2 and allow_floor_relaxation:
         # The second solve is diagnostic only and is explicitly reported as such.
         for t in range(h):
             for j in range(z):
                 ub[floor_slack_index[t, j]] = np.inf
-        res = milp(
-            c,
-            integrality=integrality,
-            bounds=Bounds(lb, ub),
-            constraints=constraints,
-            options={"time_limit": float(time_limit) - hard_budget},
-        )
+        if dhw is not None:
+            # Try a diagnostic that still meets the cylinder reserve. It
+            # should not sacrifice the whole tank for incremental indoor heat.
+            ub[dhw_shortfall] = 0
+            res = milp(
+                c,
+                integrality=integrality,
+                bounds=Bounds(lb, ub),
+                constraints=constraints,
+                options={"time_limit": max(0.001, (deadline - monotonic()) * 0.65)},
+            )
+            ub[dhw_shortfall] = np.inf
+            c[dhw_shortfall] = c[floor_slack_index[0, 0]] * (z + 1)
+            c[dhw_shortfall[-1]] *= terminal_weight
+        if res.x is None:
+            res = milp(
+                c,
+                integrality=integrality,
+                bounds=Bounds(lb, ub),
+                constraints=constraints,
+                options={"time_limit": max(0.001, deadline - monotonic())},
+            )
         floor_relaxed = True
 
     def baseline_plan():
@@ -673,9 +771,9 @@ def plan(
     status = (
         "absolute_minimum_unreachable"
         if floor_relaxed
-        else ("optimal" if res.status == 0 else "feasible_limit")
+        else ("optimal" if res.status == 0 and not peak_limited else "feasible_limit")
     )
-    summary = _summary(temp, heat, demand, space_cost, comfort, res, dt)
+    summary = _summary(temp, heat, demand, space_cost, comfort, status, dt)
     if floor_relaxed:
         summary = f"Diagnostic plan relaxes the absolute minimum by {floor_degree_hours:.2f} degree-hours; hard-floor dispatch is infeasible."
     if dhw is not None:
@@ -684,6 +782,7 @@ def plan(
         )
     return {
         "status": status,
+        **({"peak_space_needed": True} if peak_needed else {}),
         "temperature": temp.tolist(),
         "heat": heat.tolist(),
         "demand": demand.tolist(),
@@ -722,10 +821,10 @@ def plan(
     }
 
 
-def _summary(temp, heat, demand, cost, comfort, result, dt):
+def _summary(temp, heat, demand, cost, comfort, status, dt):
     """Stable human-readable status; retain solver detail separately for diagnostics."""
     active = int(np.count_nonzero(demand))
-    label = "Optimal plan" if result.status == 0 else "Feasible plan"
+    label = "Optimal plan" if status == "optimal" else "Feasible plan"
     return (
         f"{label} across {len(temp)} steps; "
         f"{active} zone-step heating decisions, {np.sum(heat) * dt:.2f} kWh thermal, "

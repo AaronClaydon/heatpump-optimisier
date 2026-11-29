@@ -449,12 +449,19 @@ def _zone_intent(settings, zone, states, live, rooms, call, journal, now, save):
     return (entity, target, actual, record), None
 
 
-def _apply_hold(client, journal, now, save, intent, minutes):
+def _apply_hold(client, journal, now, save, intent, minutes, *, latest_end=None):
     entity, target, actual, record = intent
     if target is None:
         return True
+    if latest_end:
+        minutes = min(minutes, floor((latest_end - now).total_seconds() / 60))
+        if minutes < 1:
+            return True
     if record and record["expected"] == target:
-        if (parsed_time(record["expires"]) - now).total_seconds() >= minutes * 60 - 60:
+        expires = parsed_time(record["expires"])
+        if (latest_end is None or expires <= latest_end) and (
+            expires - now
+        ).total_seconds() >= minutes * 60 - 60:
             return True
     expires = now + timedelta(minutes=minutes)
     journal.setdefault("holds", {})[entity] = {
@@ -754,7 +761,7 @@ def execute(client, settings, status, observed, journal, now, save):
                     entities=[zone["climate"]],
                 )
         else:
-            intents.append(intent)
+            intents.append((intent, desired, index))
 
     flow_message = None
     if water_now and errors:
@@ -779,8 +786,27 @@ def execute(client, settings, status, observed, journal, now, save):
         if flow_message == "Shared flow service failed.":
             return {"mode": "fallback", "reason": flow_message}
 
-    for intent in intents:
-        if not _apply_hold(client, journal, now, save, intent, duration):
+    next_peak_start, next_peak = next(
+        (
+            (peak, period)
+            for period in status.get("peak_periods", [])
+            if (peak := parsed_time(period.get("start"))) and peak > now
+        ),
+        (None, {}),
+    )
+    peak_zone_minutes = next_peak.get("zone_minutes", [0] * len(zones))
+    for intent, desired, index in intents:
+        if not _apply_hold(
+            client,
+            journal,
+            now,
+            save,
+            intent,
+            duration,
+            latest_end=next_peak_start
+            if desired and not peak_zone_minutes[index]
+            else None,
+        ):
             return {
                 "mode": "fallback",
                 "reason": f"{intent[0]} did not accept its timed hold.",
@@ -789,7 +815,7 @@ def execute(client, settings, status, observed, journal, now, save):
         # A service response is not relay or compressor confirmation. Use the
         # next live observation before transferring the plant to hot water.
         if (
-            any(intent[2] for intent in intents)
+            any(intent[2] for intent, _, _ in intents)
             or mode not in IDLE
             or binary(live, settings["inputs"].get("compressor")) is not False
             or any(
@@ -799,7 +825,7 @@ def execute(client, settings, status, observed, journal, now, save):
                     or intent[3]["expected"] != intent[1]
                     or not intent[3].get("observed")
                 )
-                for intent in intents
+                for intent, _, _ in intents
             )
         ):
             return {

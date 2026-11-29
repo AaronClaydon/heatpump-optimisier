@@ -91,3 +91,25 @@ def test_live_regular_dhw_finishes_cycle_before_returning_to_space_heating():
     assert result["dhw"]["active"] == [True, True]
     assert result["dhw"]["predicted_temperature"][-1] >= 46.5 - 1e-6
     assert all(abs(sum(row)) < 1e-6 for row in result["heat"])
+
+
+def test_peak_guard_blocks_a_new_start_and_preserves_an_active_cycle():
+    args = {"price": [0.43, 0.14], "low": [[18], [18]], "outdoor": [18, 18]}
+    tank = base_dhw(minimum=45.4, avoid_peak_starts=[True, False])
+    waiting = call(dhw=tank, **args)
+    assert waiting["dhw"]["active"] == [False, True]
+    running = call(dhw=tank | {"active": True}, **args)
+    assert running["dhw"]["active"][0]
+
+
+def test_diagnostic_infeasible_room_preserves_cylinder_reserve_when_possible():
+    result = call(
+        outdoor=[0, 0],
+        absolute=[22.0],
+        low=[22.0],
+        allow_floor_relaxation=True,
+        dhw=base_dhw(current=39.8, target=41, capacity_kwh_c=0.2, regular_cycle=True),
+    )
+    assert result["status"] == "absolute_minimum_unreachable"
+    assert result["dhw"]["active"][0]
+    assert result["dhw"]["reserve_degree_hours"] < 1e-6

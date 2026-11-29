@@ -53,6 +53,75 @@ def test_negative_tariff_can_heat_before_comfort_requires_it():
     assert p["cost"] is not None
 
 
+def test_peak_block_defers_heat_even_when_comfort_target_will_be_missed():
+    result = call(price=[0.50, 0.10], space_peak_fraction=[1, 0])
+
+    assert result["status"] == "optimal"
+    assert result["demand"] == [[False], [True]]
+    assert result["heat"][0] == [0]
+    assert result["comfort_degree_hours"] > 0
+    assert result["absolute_degree_hours"] == 0
+
+
+def test_peak_block_allows_current_minimum_run_but_no_extension():
+    result = call(
+        space_peak_fraction=[1, 1],
+        initial_on=[True],
+        min_on=60,
+        elapsed=[35],
+        on_off=True,
+    )
+
+    assert result["demand"] == [[True], [False]]
+    assert result["heat"] == [[5], [0]]
+
+
+def test_peak_heat_is_limited_to_what_the_room_floor_needs():
+    result = call(
+        absolute=[18],
+        space_peak_fraction=[1, 0],
+        allow_floor_relaxation=True,
+    )
+
+    assert result["status"] == "optimal"
+    assert result["peak_space_needed"]
+    assert np.isclose(result["heat"][0][0], 1.625, atol=1e-5)
+    assert np.isclose(result["temperature"][0][0], 18)
+    assert result["absolute_degree_hours"] == 0
+
+
+def test_cost_uses_three_distinct_prices_when_preheating_is_possible():
+    result = call(
+        models=[ZoneModel(loss=0, gain=1)],
+        temps=[19],
+        outdoor=[5] * 3,
+        solar=[0] * 3,
+        price=[0.3, 0.12, 0.48],
+        cop=[3] * 3,
+        low=[[19], [19], [20]],
+        high=[21],
+        absolute=[17],
+        space_peak_fraction=[0, 0, 1],
+    )
+    assert np.allclose(result["heat"], [[0], [1], [0]])
+    assert np.isclose(result["cost"], 0.02)
+
+
+def test_peak_heat_compensates_when_preheat_ceiling_is_too_low_to_coast():
+    result = call(
+        temps=[20],
+        models=[ZoneModel(loss=0.1, gain=1)],
+        low=[19],
+        high=[20],
+        absolute=[19],
+        space_peak_fraction=[0, 1],
+    )
+    assert result["status"] == "optimal"
+    assert result["peak_space_needed"]
+    assert np.allclose(result["temperature"], [[20], [19]], atol=1e-5)
+    assert np.allclose(result["heat"], [[1.5], [0.5]], atol=1e-5)
+
+
 def test_hard_absolute_floor_reports_infeasible_when_unreachable():
     p = call(
         temps=[10],

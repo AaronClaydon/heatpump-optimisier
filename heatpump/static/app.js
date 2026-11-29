@@ -148,6 +148,24 @@ function renderPlanOverview(status) {
   const peak = (status.peak_periods || []).map((window) => ({
     ...window, start: Date.parse(window.start), end: Date.parse(window.end),
   }));
+  const tariffStyles = {
+    cheap: {label: "Cheap / off-peak", colour: "#267b61"},
+    standard: {label: "Standard", colour: "#58688f"},
+    peak: {label: "Peak", colour: "#a46320"},
+  };
+  const tariffStyle = (band) => Object.hasOwn(tariffStyles, band)
+    ? tariffStyles[band] : {label: band, colour: "#546562"};
+  const tariffs = (status.tariff_windows || peak.map((window) => ({...window, band: "peak"})))
+    .map((window) => ({...window, start: new Date(window.start).valueOf(), end: new Date(window.end).valueOf()}));
+  const legend = $("#plan-overview-tariffs");
+  legend.replaceChildren();
+  legend.hidden = !tariffs.length;
+  const bands = new Set(tariffs.map(({band}) => band));
+  for (const band of new Set([...Object.keys(tariffStyles), ...bands])) {
+    if (!bands.has(band)) continue;
+    const {label, colour} = tariffStyle(band);
+    element("li", label, legend).style.setProperty("--band-colour", colour);
+  }
   const peakSummary = $("#plan-overview-peak");
   peakSummary.replaceChildren();
   peakSummary.hidden = !peak.length;
@@ -208,11 +226,12 @@ function renderPlanOverview(status) {
     });
 
     const axisY = height - 9;
-    for (const period of peak) {
+    for (const period of tariffs) {
       const start = x(period.start), end = x(period.end);
-      ctx.fillStyle = "#a46320";
-      ctx.fillRect(start, top - 8, end - start, 4);
-      ctx.strokeStyle = "#a46320";
+      ctx.fillStyle = tariffStyle(period.band).colour;
+      ctx.fillRect(start, top - 9, end - start, 6);
+      if (period.band !== "peak") continue;
+      ctx.strokeStyle = ctx.fillStyle;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(start, top - 4); ctx.lineTo(start, axisY - 14);
@@ -272,8 +291,13 @@ function renderPlanOverview(status) {
       active.join(", ") || "No heating scheduled",
     ];
     if (Number.isFinite(flow[index])) bits.push("Flow " + format(flow[index], " °C", 1));
-    const period = peak.find(({start, end}) => start < ends[index] && end > starts[index]);
-    if (period) bits.push(period.start <= starts[index] && period.end >= ends[index] ? "Peak tariff" : "Partly peak tariff");
+    const slotBands = new Set(tariffs.filter(({start, end}) => start < ends[index] && end > starts[index])
+      .map(({band}) => tariffStyle(band).label));
+    const price = status.prices?.[index];
+    if (slotBands.size) bits.push([...slotBands].join(" → ") + " tariff");
+    if (Number.isFinite(price)) {
+      bits.push(format(price * 100, "p/kWh", 1) + (slotBands.size > 1 ? " slot average" : ""));
+    }
     if (diagnostic) bits.push("Diagnostic forecast");
     detail.textContent = bits.join(" · ");
     control.setAttribute("aria-valuetext", detail.textContent);

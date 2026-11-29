@@ -91,6 +91,41 @@ def test_hygiene_status_protects_cylinder_and_keeps_normal_model_target():
     assert paused is None and advisory["status"] == "advisory_paused"
 
 
+@pytest.mark.parametrize(
+    ("current", "next_price", "avoid"),
+    [(45, 0.28, True), (40.5, 0.28, False), (45, 0.50, False)],
+)
+def test_managed_shadow_cycle_waits_through_peak_only_when_warm_and_cheaper_after(
+    current, next_price, avoid
+):
+    starts = [NOW + timedelta(minutes=30 * i) for i in range(3)]
+    reading = {
+        "current": current,
+        "target": 46,
+        "minimum": 40,
+        "active": False,
+        "hygiene_active": False,
+        "existing_schedule_prohibits": True,
+    }
+    model, summary = prepare_cylinder(
+        reading,
+        {"enabled": True, "request_entity": "button.hot_water"},
+        {},
+        starts,
+        [7] * 3,
+        30,
+        "Europe/London",
+        5,
+        "shadow",
+        peak_windows=[(starts[0], starts[1] + timedelta(minutes=5))],
+        prices=[0.43, 0.37, next_price],
+    )
+    assert model["regular_cycle"]
+    assert model["request_blocked_first"]
+    assert model["avoid_peak_starts"] == [avoid, avoid, False]
+    assert summary["coasting_through_peak"] is avoid
+
+
 def test_learning_distinguishes_draws_from_heating_and_cooling():
     starts = datetime(2026, 11, 22, tzinfo=UTC)
     samples = []

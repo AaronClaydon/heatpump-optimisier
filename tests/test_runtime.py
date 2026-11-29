@@ -28,8 +28,7 @@ def test_rolling_two_zone_plan_and_restart(tmp_path, simulated, monkeypatch):
     assert actual["status"] in ("optimal", "feasible_limit")
     assert not actual["model"]["ready"]
     assert not actual["model"]["control_ready"]
-    # This simulated week contains just two independent upstairs solo holdout episodes.
-    assert actual["model"]["metrics"]["zones"][1]["holdout_solo_episodes"] == 2
+    assert actual["model"]["metrics"]["zones"][1]["holdout_solo_episodes"] == 3
     assert len(actual["times"]) == 48
     assert len(actual["rooms"][0]) == 2
     assert np.all(np.asarray(actual["heat"]).sum(axis=1) <= 5.00001)
@@ -46,6 +45,44 @@ def test_rolling_two_zone_plan_and_restart(tmp_path, simulated, monkeypatch):
     assert not restarted.model["ready"]
     app.trigger("reset")
     assert app.read("model", None) == {}
+
+
+def test_restart_recovers_only_contiguous_thermostat_demand(tmp_path, simulated):
+    settings = demo_settings()
+    settings["zones"] = [settings["zones"][0]]
+    zone = settings["zones"][0]
+    entity = zone.get("demand") or zone["climate"]
+    now = simulated.anchor
+    app = Runtime(tmp_path, simulated, settings)
+
+    for minutes, active in [
+        (35, True),
+        (25, True),
+        (20, True),
+        (15, False),
+        (10, True),
+        (5, True),
+    ]:
+        at = now - timedelta(minutes=minutes)
+        app.sensor_history.record(
+            at,
+            {
+                entity: {
+                    "state": "on" if active else "off",
+                    "last_updated": at.isoformat(),
+                    "attributes": {"hvac_action": "heating" if active else "idle"},
+                }
+            },
+            [entity],
+            days=7,
+        )
+
+    observed = app.recent_demands(settings, now, 5)
+    assert observed["demands"] == {zone["name"]: True}
+    assert timestamp(observed["demand_since"][zone["name"]]) == now - timedelta(
+        minutes=10
+    )
+    assert app.recent_demands(settings, now + timedelta(minutes=10), 5)["demands"] == {}
 
 
 def issue(handler, method, path, body=None, host="localhost"):

@@ -38,6 +38,8 @@ To use a token file, mount it into the container with read permission for UID 10
 
 An infeasible minimum-temperature forecast reports the shortfall by zone in °C·h. A temperature 1°C below its minimum for an hour contributes 1 °C·h. Check whether the plan used a provisional thermal response when interpreting a shortfall.
 
+The optimiser first tries to hold the absolute room minimums with preheating and no new space heating during slots that overlap a labelled peak window. It can accept a temporary dip below the comfort target, and an existing call can finish its minimum run. If a peak-free plan cannot hold the room minimums, it minimises predicted peak electricity use while holding them, then considers comfort and overall cost. If no plan can hold the room minimums, the forecast is diagnostic and Automatic falls back to conventional heating. All hours use their actual forecast electricity rate divided by predicted COP. The plan overview shows configured tariff bands and the rate for the selected interval. Intervals crossing a tariff boundary show the time-weighted price used in the solve.
+
 To filter ventilation events, add exterior door and window contact entities to `ventilation.contacts` in Advanced settings. The optimiser archives the contacts with its existing snapshots. It skips any thermal training or validation interval that overlaps an opening of at least `min_open_minutes` (default 10) or the subsequent `settle_minutes` after closure (default 15). Brief openings and periods without contact history remain eligible. Recorder can supply earlier contact events while the archive fills. Diagnostics shows the count of flagged intervals.
 
 ### Domestic hot water
@@ -51,6 +53,8 @@ Configure `hygiene_entity` if the controller exposes an active status and `prote
 In Automatic, set `dhw.request_entity` to the Ecodan's **Regular DHW** entity. Older firmware exposes a `switch.*` and newer firmware exposes a `button.*`. The optimiser requests a cycle only when the FTC permits DHW and both space-heating demand and the compressor have stopped. The FTC's operating mode confirms the cycle, and the optimiser pauses space-heating commands while it runs. The normal cylinder target and hygiene programme stay under FTC control. [Ecodan regular DHW behaviour](https://github.com/gekkekoe/esphome-ecodan-hp/blob/main/asgard/manual.md#13-settings--dhw--legionella)
 
 Switch-based firmware can temporarily raise the target to start a regular Eco cycle. Map the live normal setpoint and restart differential, then set `dhw.request_max_c` to the verified ceiling for that temporary target. The example allows up to 53°C with a normal target of 46°C and a 6°C restart differential.
+
+When a regular DHW request entity is configured, Shadow and Assisted model a normal recovery cycle and check the current FTC permit. The planner skips new DHW starts in a labelled peak period when the cylinder is forecast to coast above its reserve with a 1°C margin and useful heat is cheaper just afterwards. Active and protected cylinder programmes retain priority.
 
 #### Let the optimiser defer an early recovery
 

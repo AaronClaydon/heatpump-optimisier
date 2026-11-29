@@ -7,7 +7,9 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 
 from .coordinator import (
+    demand,
     fit_history,
+    fresh_states,
     make_plan,
     parsed_time,
     relevant,
@@ -117,6 +119,39 @@ class Runtime:
         self.write("control", journal)
         self.journal = journal
 
+    def recent_demands(self, settings, now, measure_minutes):
+        # Reconstruct the current run from contiguous polls after a restart.
+        # A missing sample cannot establish that the relay stayed on or off.
+        gap = timedelta(minutes=2 * measure_minutes)
+        zones = settings["zones"]
+        dwell = max(
+            max(zone.get("min_on", 30), zone.get("min_off", 30)) for zone in zones
+        )
+        snapshots = self.sensor_history.load(now - timedelta(minutes=dwell) - gap, now)
+        demands, since = {}, {}
+        oldest = now
+        for at, states in reversed(snapshots):
+            if oldest - at > gap:
+                break
+            live = fresh_states(states, settings, at)
+            for zone in zones:
+                name = zone["name"]
+                value = demand(live, zone)
+                if name not in demands:
+                    demands[name] = value
+                    since[name] = oldest
+                if (
+                    value is not None
+                    and value == demands[name]
+                    and since[name] == oldest
+                ):
+                    since[name] = at
+            oldest = at
+        return {
+            "demands": demands,
+            "demand_since": {name: at.isoformat() for name, at in since.items()},
+        }
+
     @staticmethod
     def signature(settings):
         inputs = settings["inputs"]
@@ -143,7 +178,7 @@ class Runtime:
         ]
         return json.dumps(
             [
-                "thermal-validation-v5",
+                "thermal-validation-v6",
                 settings.get("step_minutes", 30),
                 settings.get("room_fresh_minutes", 20),
                 settings.get("stale_minutes", 180),
@@ -453,9 +488,18 @@ class Runtime:
             # A degraded retraining result must immediately remove any previous readiness claim.
             model = candidate | {"signature": self.signature(settings)}
             trained = True
-        observation = update_observation(
-            states, settings, model, {} if trained else previous, now
+        if not previous:
+            previous = self.recent_demands(settings, now, measure_minutes)
+        observation_seed = (
+            {
+                key: previous[key]
+                for key in ("demands", "demand_since")
+                if key in previous
+            }
+            if trained
+            else previous
         )
+        observation = update_observation(states, settings, model, observation_seed, now)
         status = None
         if mode == "learning":
             status = {

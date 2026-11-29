@@ -109,7 +109,9 @@ def test_runtime_trains_from_local_snapshots_when_recorder_is_unavailable(
     restarted.tick()
     assert client.attempts == 1
     assert restarted.model["history_source"] == "Local snapshots"
-    assert restarted.model["history_start"] == start.isoformat()
+    assert (
+        restarted.model["history_start"] == (start + timedelta(minutes=5)).isoformat()
+    )
     assert restarted.model["metrics"]["coverage"] > 0.95
     assert restarted.model["ready"]
     assert restarted.snapshot()["sensor_history"]["count"] == 4 * 288 + 1

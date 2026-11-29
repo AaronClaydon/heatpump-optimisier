@@ -333,7 +333,18 @@ def _demand(start, minutes, tz, config, hourly):
 
 
 def prepare_cylinder(
-    reading, config, trained, starts, outdoor, minutes, timezone, plant_kw, mode
+    reading,
+    config,
+    trained,
+    starts,
+    outdoor,
+    minutes,
+    timezone,
+    plant_kw,
+    mode,
+    *,
+    peak_windows=(),
+    prices=(),
 ):
     trained = trained or {}
     if not config.get("enabled"):
@@ -373,6 +384,7 @@ def prepare_cylinder(
     capacity = trained.get(
         "capacity_kwh_c", config.get("volume_litres", 190) * WATER_KWH_PER_LITRE_C
     )
+    managed = bool(config.get("request_entity"))
     model = {
         "current": current,
         "target": target,
@@ -389,10 +401,10 @@ def prepare_cylinder(
         ],
         "blocked": reserved,
         "active": reading["active"],
-        "regular_cycle": mode == "automatic",
+        "regular_cycle": managed,
         # A denied request is different from a protected programme. Space
         # heating can still use the plant when normal DHW is prohibited.
-        "request_blocked_first": mode == "automatic"
+        "request_blocked_first": managed
         and (
             (
                 reading["existing_schedule_prohibits"] is not False
@@ -402,8 +414,39 @@ def prepare_cylinder(
         )
         and not reading["active"],
     }
+    if managed and peak_windows:
+        # A warm tank can wait through expensive periods that it would cross
+        # without heating. Use the reserve plus a margin for model error.
+        coast = []
+        temperature = current
+        for draw in model["draw_kwh"]:
+            previous = temperature
+            temperature += (
+                model["loss"] * (model["ambient"] - temperature) - draw / capacity
+            )
+            coast.append(min(previous, temperature))
+        step = timedelta(minutes=minutes)
+        effective = [value / cop for value, cop in zip(prices, model["cop"])]
+        avoid = [False] * len(starts)
+        for start, end in peak_windows:
+            slots = [
+                index
+                for index, at in enumerate(starts)
+                if at < end and at + step > start
+            ]
+            if not slots or slots[-1] + 1 >= len(effective):
+                continue
+            after = slots[-1] + 1
+            if min(coast[i] for i in slots) >= minimum + 1 and effective[after] < min(
+                effective[i] for i in slots
+            ):
+                for index in slots:
+                    avoid[index] = True
+        model["avoid_peak_starts"] = avoid
     summary = reading | {
         "status": "planned",
+        "coasting_through_peak": (model.get("avoid_peak_starts") or [False])[0]
+        and not reading["active"],
         "capacity_kwh_c": capacity,
         "protected": reserved,
         "first_protected_start": next(

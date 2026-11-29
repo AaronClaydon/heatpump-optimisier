@@ -274,9 +274,9 @@ def _local_band(dt, schedule, tz):
     return None
 
 
-def peak_tariff_windows(start, end, schedule, timezone_name):
-    """Find labelled peak periods in the forecast horizon, on an absolute timeline."""
-    if not any(band.get("band") == "peak" for band in schedule):
+def tariff_windows(start, end, schedule, timezone_name):
+    """Find contiguous local tariff bands on an absolute timeline."""
+    if not schedule:
         return []
     tz = ZoneInfo(timezone_name)
     cursor = timestamp(start)
@@ -286,11 +286,12 @@ def peak_tariff_windows(start, end, schedule, timezone_name):
         boundary = min(
             end, cursor.replace(second=0, microsecond=0) + timedelta(minutes=1)
         )
-        if _local_band(cursor, schedule, tz) == "peak":
-            if windows and windows[-1][1] == cursor:
-                windows[-1] = windows[-1][0], boundary
+        band = _local_band(cursor, schedule, tz)
+        if band is not None:
+            if windows and windows[-1][1:] == (cursor, band):
+                windows[-1] = windows[-1][0], boundary, band
             else:
-                windows.append((cursor, boundary))
+                windows.append((cursor, boundary, band))
         cursor = boundary
     return windows
 

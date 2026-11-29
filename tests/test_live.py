@@ -78,6 +78,28 @@ def test_ready_plan_runs_only_current_interval_and_suppresses_identical_writes()
     assert client.writes[-1] == ("release", "climate.room")
 
 
+def test_heating_hold_buffer_cannot_extend_into_a_peak_window():
+    parts = configured()
+    client, _, status, _, journal = parts
+    peak_start = NOW + timedelta(minutes=31)
+    status["peak_periods"] = [{"start": peak_start.isoformat()}]
+
+    assert run(parts)["mode"] == "automatic"
+    assert client.writes == [("hold", "climate.room", 20, 31)]
+    assert journal["holds"]["climate.room"]["expires"] == peak_start.isoformat()
+
+
+def test_heating_hold_can_cross_peak_when_the_plan_requires_it():
+    parts = configured()
+    client, _, status, _, _ = parts
+    status["peak_periods"] = [
+        {"start": (NOW + timedelta(minutes=31)).isoformat(), "zone_minutes": [30]}
+    ]
+
+    assert run(parts)["mode"] == "automatic"
+    assert client.writes == [("hold", "climate.room", 20, 32)]
+
+
 def test_manual_hold_is_preserved_after_restart_and_pauses_reacquisition():
     parts = configured()
     client, settings, status, observed, journal = parts
