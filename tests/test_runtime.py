@@ -26,7 +26,10 @@ def test_rolling_two_zone_plan_and_restart(tmp_path, simulated, monkeypatch):
     app.tick()
     actual = app.snapshot()["status"]
     assert actual["status"] in ("optimal", "feasible_limit")
-    assert actual["model"]["ready"]
+    assert not actual["model"]["ready"]
+    assert not actual["model"]["control_ready"]
+    # This simulated week contains just two independent upstairs solo holdout episodes.
+    assert actual["model"]["metrics"]["zones"][1]["holdout_solo_episodes"] == 2
     assert len(actual["times"]) == 48
     assert len(actual["rooms"][0]) == 2
     assert np.all(np.asarray(actual["heat"]).sum(axis=1) <= 5.00001)
@@ -39,7 +42,8 @@ def test_rolling_two_zone_plan_and_restart(tmp_path, simulated, monkeypatch):
     app.configure(changed)
     restarted = Runtime(tmp_path, simulated, None)
     assert restarted.settings["zones"][0]["rooms"][0]["target"] == 20.6
-    assert restarted.model["ready"]
+    assert restarted.model["metrics"] == actual["model"]["metrics"]
+    assert not restarted.model["ready"]
     app.trigger("reset")
     assert app.read("model", None) == {}
 

@@ -91,3 +91,27 @@ def test_runtime_trains_from_local_snapshots_when_recorder_is_unavailable(
     restarted.tick()
     assert client.attempts == 1
     assert restarted.model["history_source"] == "Local snapshots"
+
+
+def test_archive_preserves_thermostat_target_hold_preset_and_actual_call(tmp_path):
+    store = SnapshotStore(tmp_path / "sensors.sqlite3")
+    climate = {
+        "state": "heat",
+        "attributes": {
+            "current_temperature": 20.5,
+            "temperature": 21.0,
+            "preset_mode": "boost",
+            "hold_on": True,
+            "hvac_action": "idle",
+            "friendly_name": "Private label",
+        },
+    }
+    store.record(NOW, {"climate.room": climate}, ["climate.room"], days=7)
+    ((_, states),) = store.load(NOW, NOW)
+    assert states["climate.room"]["attributes"] == {
+        "current_temperature": 20.5,
+        "temperature": 21.0,
+        "preset_mode": "boost",
+        "hold_on": True,
+        "hvac_action": "idle",
+    }

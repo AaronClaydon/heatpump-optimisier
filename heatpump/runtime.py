@@ -43,7 +43,11 @@ class Runtime:
         self.model = self.read("model", {})
         if self.model.get("signature") != self.signature(self.settings):
             self.model = {}
-        self.status = {} if disarmed else self.read("plan", {})
+        self.status = {} if disarmed or not self.model else self.read("plan", {})
+        if (self.status.get("model") or {}).get("signature") != self.model.get(
+            "signature"
+        ):
+            self.status = {}
         self.observed = {}
         self.ledger = self.read("energy", {})
         self.journal = self.read("control", {})
@@ -99,6 +103,7 @@ class Runtime:
         ]
         return json.dumps(
             [
+                "thermal-validation-v2",
                 settings.get("step_minutes", 30),
                 settings.get("room_fresh_minutes", 20),
                 settings.get("stale_minutes", 180),
@@ -132,6 +137,21 @@ class Runtime:
     def configure(self, settings):
         settings = validate(settings, automatic=self.automatic)
         with self.lock:
+            if self.settings.get("mode") == "automatic" and self.journal.get("owned"):
+                from .control import reconcile_owned
+
+                # Recovery uses the original mappings before mode or entity changes.
+                recovery = reconcile_owned(
+                    self.client,
+                    self.settings,
+                    self.journal,
+                    now_utc(),
+                    self.save_control,
+                )
+                if self.journal.get("owned"):
+                    raise ValueError(
+                        "Thermostat recovery is pending. " + recovery["reason"]
+                    )
             self.write("settings", settings)
             if self.signature(settings) != self.signature(self.settings):
                 self.model = {}
@@ -165,6 +185,10 @@ class Runtime:
                 "room_history": self.room_history,
                 "sensor_history": self.snapshot_summary,
                 "automatic_available": self.automatic,
+                "control_recovery": {
+                    "owned": self.journal.get("owned", {}),
+                    "events": self.journal.get("events", []),
+                },
                 "demo": getattr(self.client, "demo", False),
             }
 

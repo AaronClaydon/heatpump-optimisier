@@ -163,6 +163,37 @@ def sun_reading(states, settings):
         return 0.0
 
 
+def zone_heat_input(mode, thermal_kw, demands, shares, limit_kw):
+    if mode in ("idle", "dhw", "hygiene"):
+        return [0.0] * len(shares)
+    if (
+        mode != "space"
+        or thermal_kw is None
+        or not 0 <= thermal_kw <= limit_kw
+        or None in demands
+    ):
+        return None
+    total = sum(share for share, active in zip(shares, demands) if active)
+    if total == 0:
+        return [0.0] * len(shares) if thermal_kw == 0 else None
+    return [
+        thermal_kw * share / total if active else 0.0
+        for share, active in zip(shares, demands)
+    ]
+
+
+def propagate_storage(bounds, retention, heat, limit_kw):
+    """Propagate the range of stored heat allowed by known or missing input."""
+    lower, upper = bounds
+    input_lower, input_upper = (
+        (heat, heat) if heat is not None and isfinite(heat) else (0.0, limit_kw)
+    )
+    return [
+        float(retention * lower + (1 - retention) * input_lower),
+        float(retention * upper + (1 - retention) * input_upper),
+    ]
+
+
 def fit_history(history, start, now, settings, *, local_snapshots=()):
     minutes = settings.get("step_minutes", 30)
     step = timedelta(minutes=minutes)
@@ -170,6 +201,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     sample = timedelta(minutes=5)
     zones = settings["zones"]
     config = settings["inputs"]
+    thermal_limit = 1.5 * settings.get("plant_kw", 5)
     intervals = int((now - start) / step)
     measurements = aligned(
         history,
@@ -183,11 +215,25 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     single_zone_power = [[] for _ in zones]
     offset_samples = {}
     all_pairs = []
+    room_observations = [
+        {room["sensor"]: [] for room in zone["rooms"]} for zone in zones
+    ]
     for index, (snapshot, locally_sampled) in enumerate(measurements):
         at = start + index * sample
         temperatures, room_readings, _, _ = zone_temperatures(
             snapshot, settings, at, live=locally_sampled
         )
+        if index % substeps == 0:
+            for series, rooms in zip(room_observations, room_readings):
+                for room in rooms:
+                    # Require a recent Recorder state update at each endpoint.
+                    # Repeated polls of the same old value add no new evidence.
+                    updated = state_time(snapshot.get(room["sensor"], {}))
+                    direct = room["measured"]
+                    fresh = updated is not None and timedelta() <= at - updated < sample
+                    series[room["sensor"]].append(
+                        direct if direct is not None and fresh else np.nan
+                    )
         all_pairs.append(
             [
                 (room["sensor"], room["pair"])
@@ -203,7 +249,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         demands = [demand(snapshot, zone) for zone in zones]
         thermal = readings.get("thermal_kw")
         mode = readings.get("mode")
-        if thermal is not None and thermal > 1.5 * settings.get("plant_kw", 5):
+        if thermal is not None and thermal > thermal_limit:
             thermal = None
         if tank.get("enabled"):
             tank_temp = cylinder_temperature(
@@ -272,26 +318,11 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         median(power) if len(power) >= 6 else zone.get("kw", 3)
         for power, zone in zip(single_zone_power, zones)
     ]
-    heat = []
-    for _, _, demands, mode, thermal, _ in rows:
-        total = sum(share for share, active in zip(shares, demands) if active)
-        if mode in ("idle", "dhw", "hygiene"):
-            heat.append([0.0] * len(zones))
-        elif (
-            mode == "space"
-            and thermal is not None
-            and thermal >= 0
-            and None not in demands
-            and total > 0
-        ):
-            heat.append(
-                [
-                    thermal * share / total if active else 0.0
-                    for share, active in zip(shares, demands)
-                ]
-            )
-        else:
-            heat.append([np.nan] * len(zones))
+    heat = [
+        zone_heat_input(mode, thermal, demands, shares, thermal_limit)
+        or [np.nan] * len(zones)
+        for _, _, demands, mode, thermal, _ in rows
+    ]
     temps = np.asarray([row[0] for row in rows[::substeps]], dtype=float)
     outdoor = np.asarray([row[1] for row in rows[::substeps]], dtype=float)
     solar = np.asarray([row[5] for row in rows[::substeps]], dtype=float)
@@ -312,12 +343,31 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         solar,
         [zone["kind"] for zone in zones],
         minutes,
+        room_observations=[
+            {sensor: values[first // substeps :] for sensor, values in series.items()}
+            for series in room_observations
+        ],
     )
+    storage_bounds = [[0.0, thermal_limit] for _ in zones]
+    per_sample_retention = [
+        model.retention ** (1 / substeps) for model in fitted.models
+    ]
+    for heat_sample in heat[:-1]:
+        storage_bounds = [
+            propagate_storage(bounds, retention, power, thermal_limit)
+            for bounds, retention, power in zip(
+                storage_bounds, per_sample_retention, heat_sample
+            )
+        ]
     result = {
         "models": [asdict(model) for model in fitted.models],
-        "storage": list(map(float, fitted.storage)),
+        "storage": [sum(bounds) / 2 for bounds in storage_bounds],
+        "storage_kw_bounds": storage_bounds,
+        "heat_allocation_kw": shares,
         "metrics": fitted.metrics,
         "ready": bool(fitted.ready),
+        "control_ready": False,
+        "control_reason": "No commissioned thermostat action and heat-delivery model is available.",
         "trained_at": now.isoformat(),
         "attribution": [
             "solo-zone history" if len(power) >= 6 else "configured capacity"
@@ -455,6 +505,9 @@ def make_plan(client, states, settings, trained, observed, now):
         "rooms": rooms,
         "energy": energy(live, config),
         "model": trained,
+        "storage_kw_bounds": observed.get(
+            "storage_kw_bounds", trained.get("storage_kw_bounds")
+        ),
     }
     tank = settings.get("dhw", {})
     if tank.get("enabled"):
@@ -705,29 +758,42 @@ def update_observation(states, settings, trained, previous, now):
             "observed_hygiene": cylinder["hygiene_active"],
             "existing_schedule_prohibits": cylinder["existing_schedule_prohibits"],
         }
-    if trained and 0 < elapsed <= 2 * settings.get("measure_minutes", 5):
-        stored = previous.get("storage", trained["storage"])
-        if len(stored) == len(trained["models"]):
-            result["storage"] = []
-            shares = [
-                zone.get("kw", 3)
-                if previous.get("demands", {}).get(zone["name"])
-                else 0.0
-                for zone in settings["zones"]
-            ]
-            total = sum(shares)
+    if trained:
+        zones = settings["zones"]
+        limit_kw = 1.5 * settings.get("plant_kw", 5)
+        step = settings.get("step_minutes", 30)
+        shares = trained.get(
+            "heat_allocation_kw", [zone.get("kw", 3) for zone in zones]
+        )
+        prior = previous.get("storage_kw_bounds", trained.get("storage_kw_bounds"))
+        if prior is None:
+            prior = [[0.0, limit_kw] for _ in zones]
+        if (
+            last_seen is None
+            and (fit_time := parsed_time(trained.get("trained_at"))) is not None
+        ):
+            elapsed = (now - fit_time).total_seconds() / 60
+        measured_input = None
+        if last_seen is not None and 0 < elapsed <= 2 * min(
+            settings.get("measure_minutes", 5), 5
+        ):
             power = previous.get("energy", {})
-            thermal = (
-                (power.get("thermal_kw") or 0.0)
-                if power.get("mode") == "space"
-                else 0.0
+            measured_input = zone_heat_input(
+                power.get("mode"),
+                power.get("thermal_kw"),
+                [previous.get("demands", {}).get(zone["name"]) for zone in zones],
+                shares,
+                limit_kw,
             )
-            for item, old, share in zip(trained["models"], stored, shares):
-                retention = item["retention"] ** (
-                    elapsed / settings.get("step_minutes", 30)
+        if elapsed > 0:
+            prior = [
+                propagate_storage(
+                    bounds, item["retention"] ** (elapsed / step), heat, limit_kw
                 )
-                result["storage"].append(
-                    retention * old
-                    + (1 - retention) * (thermal * share / total if total else 0.0)
+                for item, bounds, heat in zip(
+                    trained["models"], prior, measured_input or [None] * len(zones)
                 )
+            ]
+        result["storage_kw_bounds"] = prior
+        result["storage"] = [sum(bounds) / 2 for bounds in prior]
     return result

@@ -1,4 +1,7 @@
+from copy import deepcopy
 from datetime import UTC, datetime
+
+import pytest
 
 from heatpump.control import dispatch
 
@@ -114,172 +117,144 @@ def test_unverified_or_shadow_control_never_writes():
     assert client.writes == []
 
 
-def test_plan_sets_conventional_fallback_and_persists_ownership_before_write():
-    client, settings, status, observed = setup(target=20)
+def test_optimal_forecast_and_matching_targets_never_authorize_power_dispatch():
+    client, settings, status, observed = setup(target=18)
+    for heat in (0, 0.5, 3):
+        status["heat"] = [[heat]]
+        result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
+        assert result["mode"] == "inhibited"
+        assert "commissioned" in result["reason"]
+    assert not client.writes
+
+
+def ownership(entity="climate.room"):
+    return {entity: {"expected": 21.0, "previous": 20.0}}
+
+
+def test_recovery_waits_for_readback_across_restart_and_preserves_manual_edit():
+    client, settings, status, observed = setup(target=21)
+    journal = {"owned": ownership()}
     saved = []
-    events = []
-    client.set_temperature = lambda entity, value: (
-        events.append("write"),
-        client.writes.append((entity, value)),
+
+    def save(value):
+        saved.append(deepcopy(value))
+
+    result = dispatch(client, settings, status, observed, journal, NOW, save)
+    assert result["mode"] == "recovery_pending"
+    assert client.writes == [("climate.room", 20)]
+    assert saved[0]["owned"]["climate.room"]["phase"] == "restore_pending"
+    assert [e["event"] for e in journal["events"]] == [
+        "restore_requested",
+        "restore_service_returned",
+    ]
+    result = dispatch(client, settings, status, observed, saved[-1], NOW, save)
+    assert len(client.writes) == 1
+    client.current["climate.room"]["attributes"]["temperature"] = 19
+    result = dispatch(client, settings, status, observed, journal, NOW, save)
+    assert result["mode"] == "conflict" and not journal["owned"]
+    assert journal["events"][-1]["event"] == "manual_target_preserved"
+    assert len(client.writes) == 1
+
+
+def test_partial_two_zone_restore_and_bounded_durable_outcomes():
+    client, settings, status, observed = setup(target=21)
+    second = deepcopy(settings["zones"][0])
+    second["climate"] = second["control"]["climate"] = "climate.other"
+    settings["zones"].append(second)
+    client.current["climate.other"] = deepcopy(client.current["climate.room"])
+    journal = {"owned": ownership() | ownership("climate.other"), "events": [{}] * 256}
+
+    def write(entity, target):
+        if entity == "climate.other":
+            raise OSError("service failed")
+        client.current[entity]["attributes"]["temperature"] = target
+
+    client.set_temperature = write
+    dispatch(client, settings, status, observed, journal, NOW, lambda _: None)
+    assert set(journal["owned"]) == {"climate.room", "climate.other"}
+    assert journal["events"][-1]["event"] == "restore_service_failed"
+    assert len(journal["events"]) == 256
+    dispatch(client, settings, status, observed, journal, NOW, lambda _: None)
+    assert set(journal["owned"]) == {"climate.other"}
+    assert journal["events"][-1]["event"] == "restored_observed"
+
+
+@pytest.mark.parametrize(
+    "entity,value",
+    [
+        ("sensor.mode", "Cooling"),
+        ("sensor.mode", "Heating fault"),
+        ("sensor.mode", "Hot Water"),
+        ("binary_sensor.defrost", "unavailable"),
+        ("binary_sensor.compressor", "unavailable"),
+        ("binary_sensor.guard", "unknown"),
+        ("binary_sensor.guard", "unavailable"),
+        ("binary_sensor.guard", "on"),
+    ],
+)
+def test_recovery_requires_positive_safe_mode_and_inactive_inhibitors(entity, value):
+    client, settings, status, observed = setup(target=21)
+    settings["zones"][0]["control"]["manual_hold_entity"] = "binary_sensor.guard"
+    client.current["binary_sensor.compressor"]["state"] = "off"
+    client.current["binary_sensor.guard"] = deepcopy(
+        client.current["binary_sensor.defrost"]
     )
-    result = dispatch(
-        client,
-        settings,
-        status,
-        observed,
-        {},
-        NOW,
-        lambda journal: (events.append("save"), saved.append(journal.copy())),
-    )
-    assert result["mode"] == "dispatched"
-    assert client.writes == [("climate.room", 18.0)]
-    assert saved[0]["owned"]["climate.room"]["expected"] == 18.0
-    assert saved[0]["owned"]["climate.room"]["previous"] == 20.0
-    assert events == ["save", "write"]
-
-
-def test_owned_heating_boost_does_not_ratchet_and_obeys_one_degree_steps():
-    client, settings, status, observed = setup(target=20.0)
-    settings["zones"][0]["control"]["boost_c"] = 1.0
-    client.current["climate.room"]["attributes"]["target_temp_step"] = 1.0
-    client.current["binary_sensor.demand"]["state"] = "on"
-    client.current["climate.room"]["attributes"]["hvac_action"] = "heating"
-    status["heat"] = [[1.0]]
-    journal = {
-        "owned": {
-            "climate.room": {
-                "expected": 20.0,
-                "previous": 20.0,
-                "action_at": NOW.isoformat(),
-            }
-        }
-    }
+    client.current[entity]["state"] = value
+    journal = {"owned": ownership()}
     result = dispatch(client, settings, status, observed, journal, NOW, lambda _: None)
-    assert result["mode"] == "dispatched"
-    assert client.writes == [("climate.room", 21.0)]
-    assert journal["owned"]["climate.room"]["expected"] == 21.0
-    assert journal["owned"]["climate.room"]["previous"] == 20.0
-    client.current["climate.room"]["attributes"]["temperature"] = 21.0
-    client.writes.clear()
+    assert result["mode"] == "recovery_pending"
+    assert not client.writes and journal["owned"]
+
+
+def test_shadow_cannot_restore_owned_thermostat_or_modify_journal():
+    client, settings, status, observed = setup(target=21)
+    settings["mode"] = "shadow"
+    journal = {"owned": ownership()}
     result = dispatch(client, settings, status, observed, journal, NOW, lambda _: None)
-    assert result["mode"] == "optimal"
-    assert client.writes == []
+    assert result["mode"] == "shadow" and not client.writes
+    assert journal == {"owned": ownership()}
 
 
-def test_manual_target_change_releases_ownership_without_overwrite():
-    client, settings, status, observed = setup(target=19.5)
-    journal = {
-        "owned": {
-            "climate.room": {
-                "expected": 20.0,
-                "previous": 19.0,
-                "action_at": NOW.isoformat(),
-            }
-        }
-    }
-    saved = []
-    result = dispatch(client, settings, status, observed, journal, NOW, saved.append)
-    assert result["mode"] == "conflict"
-    assert client.writes == []
-    assert saved[0]["owned"] == {}
-    result = dispatch(client, settings, status, observed, journal, NOW, saved.append)
-    assert result["mode"] == "conflict"
-    assert client.writes == []
-
-
-def test_missing_tariff_fails_closed_without_write():
-    client, settings, status, observed = setup()
-    del client.current["sensor.price"]
-    result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
-    assert result["mode"] == "inhibited"
-    assert "tariff" in result["reason"]
-    assert client.writes == []
-
-
-def test_daily_tariff_event_uses_current_interval_coverage_not_entity_recency():
-    client, settings, status, observed = setup()
-    del settings["inputs"]["price_entity"]
-    settings["inputs"]["tariff_entities"] = ["event.octopus"]
-    client.current["event.octopus"] = {
-        "state": "published",
-        "last_reported": "2026-11-27T12:00:00+00:00",
-        "attributes": {
-            "rates": [
-                {
-                    "start": NOW.isoformat(),
-                    "end": "2026-11-28T12:30:00+00:00",
-                    "value_inc_vat": 0.2,
-                }
-            ]
-        },
-    }
-    result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
-    assert result["mode"] == "dispatched"
-    assert client.writes == [("climate.room", 18.0)]
-
-
-def test_degraded_plan_restores_only_owned_target_then_drops_ownership():
-    client, settings, status, observed = setup(target=20.0)
-    status["generated_at"] = "2026-11-28T11:00:00+00:00"
-    journal = {
-        "owned": {
-            "climate.room": {
-                "expected": 20.0,
-                "previous": 19.0,
-                "action_at": NOW.isoformat(),
-            }
-        }
-    }
-    saved = []
-    result = dispatch(client, settings, status, observed, journal, NOW, saved.append)
-    assert result["mode"] == "restored"
-    assert client.writes == [("climate.room", 19.0)]
-    assert journal["owned"] == {}
-
-
-def test_dwell_and_nonoptimal_status_fail_closed():
-    client, settings, status, observed = setup(demand="off")
-    status["heat"] = [[2.0]]
-    client.current["binary_sensor.demand"]["state"] = "off"
-    client.current["climate.room"]["attributes"]["hvac_action"] = "idle"
-    observed["demand_since"]["Room"] = NOW.isoformat()
-    result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
-    assert result["mode"] == "inhibited"
-    assert "dwell" in result["reason"]
-    assert client.writes == []
-    status["status"] = "feasible_limit"
-    result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
-    assert result["mode"] == "inhibited"
-    assert client.writes == []
-
-
-def test_protected_cylinder_window_preserves_owned_thermostat_during_stale_plan():
-    client, settings, status, observed = setup(target=20)
+def test_protected_cylinder_window_preserves_owned_thermostat():
+    client, settings, status, observed = setup(target=21)
     settings["dhw"] = {
         "enabled": True,
         "protected_windows": [{"start": "11:30", "end": "12:45", "days": ["sat"]}],
     }
-    status["generated_at"] = "2026-11-28T11:00:00+00:00"
-    journal = {
-        "owned": {
-            "climate.room": {
-                "expected": 20.0,
-                "previous": 19.0,
-                "action_at": NOW.isoformat(),
-            }
-        }
-    }
+    journal = {"owned": ownership()}
     result = dispatch(client, settings, status, observed, journal, NOW, lambda _: None)
-    assert result["mode"] == "inhibited"
     assert "existing cylinder programme" in result["reason"]
-    assert client.writes == []
-    assert "climate.room" in journal["owned"]
+    assert not client.writes and journal["owned"]
 
 
-def test_thermostat_temperature_does_not_replace_expired_room_for_dispatch():
-    client, settings, status, observed = setup()
-    client.current["sensor.room"]["last_reported"] = "2026-11-28T11:30:00+00:00"
-    result = dispatch(client, settings, status, observed, {}, NOW, lambda _: None)
-    assert result["mode"] == "inhibited"
-    assert "room sensor is missing, invalid, or stale" in result["reason"]
-    assert client.writes == []
+def test_configuration_releases_using_old_mapping_before_persisting_exit(
+    tmp_path, monkeypatch
+):
+    from heatpump.runtime import Runtime
+
+    client, settings, _, _ = setup(target=21)
+    settings["inputs"]["weather"] = "weather.home"
+    settings["zones"][0]["rooms"][0]["target"] = 20
+    settings["plan_minutes"] = 30
+    monkeypatch.setattr("heatpump.runtime.now_utc", lambda: NOW)
+    app = Runtime(tmp_path, client, settings, automatic=True)
+    app.save_control({"owned": ownership()})
+    # Simulate a saved Automatic profile across a restart.
+    app.write("settings", settings)
+    disarmed = Runtime(tmp_path, client, settings, automatic=False)
+    assert disarmed.settings["mode"] == "shadow"
+    assert disarmed.snapshot()["control_recovery"]["owned"] == ownership()
+    assert not client.writes
+
+    changed = deepcopy(settings)
+    changed["mode"] = "shadow"
+    changed["zones"][0]["climate"] = "climate.new"
+    with pytest.raises(ValueError, match="pending"):
+        app.configure(changed)
+    assert client.writes == [("climate.room", 20)]
+    assert app.settings["mode"] == app.read("settings", {})["mode"] == "automatic"
+    client.current["climate.room"]["attributes"]["temperature"] = 20
+    app.configure(changed)
+    assert app.settings["mode"] == "shadow"
+    assert not app.journal["owned"]
+    assert len(client.writes) == 1

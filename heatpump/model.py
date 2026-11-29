@@ -76,12 +76,18 @@ def _bound_passive_coefficients(beta, zones):
     return beta
 
 
+def _rmse(errors):
+    return float(np.sqrt(np.mean(np.square(errors)))) if len(errors) else None
+
+
 def training_split(rows, step_minutes):
     days_steps = max(1, 24 * 60 // step_minutes)
     return min(max(2, rows - max(days_steps, rows // 5)), rows - 1)
 
 
-def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
+def fit(
+    temperatures, outdoor, heat, solar, kinds, step_minutes, *, room_observations=None
+) -> FitResult:
     """Fit bounded models; rows are chronological interval starts.
 
     Missing observations are NaN. A later chronological tail is reserved for
@@ -211,8 +217,23 @@ def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
     validation_counts = []
     for i, model in enumerate(models):
         forecasts = {}
+        room_series = room_observations[i] if room_observations is not None else {}
+        room_scores = {sensor: {} for sensor in room_series}
+        validated_runs = {True: set(), False: set()}
+        heldout_solo_runs = set()
+        run_start = np.arange(rows)
+        for k in range(max(1, split), rows):
+            if np.isfinite(q[k - 1 : k + 1, i]).all() and (q[k - 1, i] > 0.1) == (
+                q[k, i] > 0.1
+            ):
+                run_start[k] = run_start[k - 1]
+
         for label, length in forecast_steps.items():
             entries = []
+            persistence_errors = []
+            solo_forecast_errors = []
+            solo_without_heat_errors = []
+            room_errors = {sensor: [] for sensor in room_series}
             for origin in range(max(0, split - 1), rows - length):
                 if not np.isfinite(t[origin]).all():
                     continue
@@ -231,6 +252,40 @@ def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
                 err = float(pred[i] - t[origin + length, i])
                 active = bool(np.mean(qvals[:, i]) > 0.1)
                 entries.append((err, active))
+                persistence_errors.append(t[origin, i] - t[origin + length, i])
+                if label == "1h":
+                    calls = qvals[:, i] > 0.1
+                    if calls.all() or not calls.any():
+                        validated_runs[bool(calls[0])].add(int(run_start[origin]))
+                    if calls.all() and np.all((qvals > 0.1).sum(axis=1) == 1):
+                        heldout_solo_runs.add(int(run_start[origin]))
+                        unheated = t[origin].copy()
+                        residual = state_history[origin].copy()
+                        for k in range(origin, origin + length):
+                            unheated_q = q[k].copy()
+                            unheated_q[i] = 0.0
+                            unheated, residual = advance(
+                                models, unheated, residual, o[k], unheated_q, sun[k]
+                            )
+                        solo_forecast_errors.append(err)
+                        solo_without_heat_errors.append(
+                            unheated[i] - t[origin + length, i]
+                        )
+                for sensor, readings in room_series.items():
+                    first, last = readings[origin], readings[origin + length]
+                    if np.isfinite(first) and np.isfinite(last):
+                        # The planner translates zone changes using the room offset at origin.
+                        room_errors[sensor].append(
+                            float(first + pred[i] - t[origin, i] - last)
+                        )
+            for sensor, errors in room_errors.items():
+                room_scores[sensor][label] = {
+                    "samples": len(errors),
+                    "rmse": _rmse(errors),
+                    "max_error": max(map(abs, errors), default=None),
+                    "bias": float(np.mean(errors)) if errors else None,
+                    "eligible_zone_forecasts": len(entries),
+                }
             es = np.array([x[0] for x in entries], dtype=float)
 
             def subset_rmse(active):
@@ -243,10 +298,17 @@ def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
                 "samples": int(len(entries)),
                 "rmse": float(np.sqrt(np.mean(np.square(es)))) if len(es) else None,
                 "bias": float(np.mean(es)) if len(es) else None,
+                "solo_rmse": _rmse(solo_forecast_errors),
+                "solo_without_heat_rmse": _rmse(solo_without_heat_errors),
+                "persistence_rmse": _rmse(persistence_errors),
                 "heating_rmse": subset_rmse(True),
                 "cooling_rmse": subset_rmse(False),
             }
         per_zone[i]["forecasts"] = forecasts
+        per_zone[i]["rooms"] = room_scores
+        per_zone[i]["holdout_solo_episodes"] = len(heldout_solo_runs)
+        per_zone[i]["holdout_heating_episodes"] = len(validated_runs[True])
+        per_zone[i]["holdout_idle_episodes"] = len(validated_runs[False])
         per_zone[i]["validation_rmse"] = max(
             (v["rmse"] for v in forecasts.values() if v["rmse"] is not None),
             default=None,
@@ -306,6 +368,51 @@ def fit(temperatures, outdoor, heat, solar, kinds, step_minutes) -> FitResult:
                 "active_episodes": int(active_episodes),
                 "idle_episodes": int(idle_episodes),
             }
+        )
+        # Solo calls distinguish an emitter response from an adjacent zone's heat.
+        train_end = max(0, split - 1)
+        valid_training = (
+            np.isfinite(t[:train_end]).all(axis=1)
+            & np.isfinite(t[1:split]).all(axis=1)
+            & np.isfinite(o[:train_end])
+            & np.isfinite(sun[:train_end])
+        )
+        training_q = q[:train_end]
+        solo = (training_q[:, i] > 0.1) & ((training_q > 0.1).sum(axis=1) == 1)
+        solo &= np.isfinite(training_q).all(axis=1) & valid_training
+        solo_runs = int(np.count_nonzero(solo & ~np.r_[False, solo][:-1]))
+        # A typical observed solo call must produce at least a tenth of a degree
+        # of accumulated response in three hours, at the fitted emitter lag.
+        length = forecast_steps["3h"]
+        effect = (
+            float(np.median(training_q[solo, i]))
+            * models[i].gain
+            * sum(1 - models[i].retention ** k for k in range(1, length + 1))
+            if solo.any()
+            else 0.0
+        )
+        scores = per_zone[i]
+        scores.update(solo_episodes=solo_runs, solo_heat_response_3h_c=effect)
+        forecast = scores["forecasts"]["3h"]
+        solo_score = scores["forecasts"]["1h"]
+        informative &= (
+            solo_score["solo_rmse"] is not None
+            and solo_score["solo_rmse"] < solo_score["solo_without_heat_rmse"]
+            and scores["holdout_solo_episodes"] >= 3
+            and scores["samples"] >= 48
+            and solo_runs >= 3
+            and effect >= 0.1
+            and scores["holdout_heating_episodes"] >= 3
+            and scores["holdout_idle_episodes"] >= 3
+            and forecast["rmse"] is not None
+            and forecast["rmse"] < forecast["persistence_rmse"]
+            and all(
+                v is not None and v <= 1.5
+                for v in (
+                    scores["forecasts"]["1h"]["heating_rmse"],
+                    scores["forecasts"]["1h"]["cooling_rmse"],
+                )
+            )
         )
         informative &= (
             active_samples >= 8

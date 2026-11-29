@@ -203,24 +203,33 @@ function renderStatus() {
   const sensorHistory = snapshot.sensor_history;
   const temperatureSources = (status.zones || []).flatMap((zone, index) => {
     const thermostat = status.thermostats?.[index];
+    const storage = status.storage_kw_bounds?.[index];
     const age = (minutes) => Number.isFinite(minutes) ? ` · ${Math.round(minutes)} min old` : "";
     return [
       [zone + " zone estimate", format(status.current?.[index], " °C", 1)],
       [zone + " thermostat reading", format(thermostat?.current, " °C", 1) + age(thermostat?.age_minutes)],
+      ...(storage?.length === 2 && storage[1] - storage[0] >= .1
+        ? [[zone + " stored heat uncertainty", `${format(storage[0], "", 1)}–${format(storage[1], " kW equivalent", 1)}`]]
+        : []),
       ...(status.rooms?.[index] || []).map((room) => {
         const measured = "measured" in room ? room.measured : room.current;
         const value = format(measured, " °C", 1) + age(room.age_minutes);
         const detail = room.source === "thermostat_estimate"
           ? ` · used ${format(room.current, " °C", 1)} from thermostat estimate`
           : room.source === "delayed" ? " · lower weight" : "";
-        return [room.name, value + detail];
+        const validation = status.model?.metrics?.zones?.[index]?.rooms?.[room.sensor]?.["3h"];
+        const score = validation?.samples
+          ? ` · 3h forecast RMSE ${format(validation.rmse, " °C", 2)} over ${validation.samples} fresh endpoint pairs`
+          : " · no 3h room validation";
+        return [room.name, value + detail + score];
       }),
     ];
   });
   for (const [label, value] of [
     ["Plan status", status.status],
-    ["Thermostat control", status.control?.reason || "Dry run"],
-    ["Model", status.model?.ready ? "Validated on held-out history" : "Learning or low confidence"],
+    ["Thermostat control", status.control?.reason || status.model?.control_reason || "Advisory only"],
+    ["Thermostats awaiting recovery", Object.keys(snapshot.control_recovery?.owned || {}).join(", ") || "None"],
+    ["Zone temperature forecast", status.model?.ready ? "Validated with observed heat" : "Learning or low confidence"],
     ["Training completed", status.model?.trained_at],
     ["Training history", status.model?.history_source],
     ["History samples", status.model?.samples],
@@ -251,7 +260,7 @@ function renderSettings() {
   if (editing) return;
   const modeSelect = $("#mode-select");
   if (snapshot.automatic_available && !modeSelect.querySelector('option[value="automatic"]')) {
-    const option = element("option", "Automatic · guarded thermostat control", modeSelect);
+    const option = element("option", "Automatic · recovery only", modeSelect);
     option.value = "automatic";
   }
   modeSelect.value = settings.mode || "shadow";

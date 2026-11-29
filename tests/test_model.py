@@ -96,3 +96,54 @@ def test_validation_reports_multiple_horizons_bias_and_heating_cooling():
     # cannot become negative, even when fitting a many-zone model.
     fitted = result.models[0]
     assert fitted.loss + sum(fitted.coupling) <= 0.9500001
+
+
+def test_flat_temperatures_collinear_calls_and_passive_holdout_cannot_pass():
+    n = 240
+    heat = np.zeros((n, 2))
+    heat[:180] = np.repeat([0.0, 2.0], 3)[np.arange(180) % 6, None]
+    result = fit(
+        np.full((n, 2), 21.0),
+        np.full(n, 7.0),
+        heat,
+        np.zeros(n),
+        ["underfloor", "radiator"],
+        30,
+    )
+    assert not result.ready
+    for zone in result.metrics["zones"]:
+        assert zone["solo_episodes"] == zone["holdout_heating_episodes"] == 0
+        assert zone["forecasts"]["overnight"]["rmse"] == 0.0
+        assert zone["forecasts"]["overnight"]["persistence_rmse"] == 0.0
+
+
+def test_identifiable_fit_passes_and_unobserved_room_is_never_scored():
+    n = 400
+    heat = np.where((np.arange(n) // 4) % 2, 3.0, 0.0)[:, None]
+    outdoor = np.full(n, 8.0)
+    solar = np.zeros(n)
+    model = ZoneModel(0.02, 0.2, 0.3, (0.0,))
+    temperatures = np.empty((n, 1))
+    temperatures[0] = 20.0
+    storage = [0.0]
+    for k in range(n - 1):
+        temperatures[k + 1], storage = advance(
+            [model], temperatures[k], storage, outdoor[k], heat[k], 0
+        )
+    result = fit(
+        temperatures,
+        outdoor,
+        heat,
+        solar,
+        ["radiator"],
+        30,
+        room_observations=[
+            {"fresh": temperatures[:, 0] - 0.5, "expired": np.full(n, np.nan)}
+        ],
+    )
+    assert result.ready
+    rooms = result.metrics["zones"][0]["rooms"]
+    assert rooms["fresh"]["3h"]["samples"] > 0
+    assert rooms["fresh"]["3h"]["rmse"] < 0.1
+    assert rooms["expired"]["3h"]["samples"] == 0
+    assert rooms["expired"]["3h"]["rmse"] is None

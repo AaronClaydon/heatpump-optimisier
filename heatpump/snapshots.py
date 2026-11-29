@@ -11,6 +11,9 @@ ATTRIBUTES = (
     "temperature_unit",
     "current_temperature",
     "hvac_action",
+    "temperature",
+    "preset_mode",
+    "hold_on",
 )
 STATE_FIELDS = ("state", "last_reported", "last_updated", "last_changed")
 
