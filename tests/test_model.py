@@ -156,7 +156,7 @@ def test_flat_temperatures_collinear_calls_and_passive_holdout_cannot_pass():
         assert zone["forecasts"]["overnight"]["persistence_rmse"] == 0.0
 
 
-def test_identifiable_fit_passes_and_unobserved_room_is_never_scored():
+def test_room_validation_scores_direct_off_grid_updates_and_gates_unobserved_room():
     n = 400
     heat = np.where((np.arange(n) // 4) % 2, 3.0, 0.0)[:, None]
     outdoor = np.full(n, 8.0)
@@ -169,6 +169,10 @@ def test_identifiable_fit_passes_and_unobserved_room_is_never_scored():
         temperatures[k + 1], storage = advance(
             [model], temperatures[k], storage, outdoor[k], heat[k], 0
         )
+    positions = np.arange(0.4, n - 1, 2.5)
+    fresh = list(
+        zip(positions, np.interp(positions, np.arange(n), temperatures[:, 0]) - 0.5)
+    )
     result = fit(
         temperatures,
         outdoor,
@@ -176,13 +180,93 @@ def test_identifiable_fit_passes_and_unobserved_room_is_never_scored():
         solar,
         ["radiator"],
         30,
-        room_observations=[
-            {"fresh": temperatures[:, 0] - 0.5, "expired": np.full(n, np.nan)}
-        ],
+        room_observations=[{"fresh": (fresh, [-0.5] * n), "expired": ([], [None] * n)}],
     )
-    assert result.ready
+    assert not result.ready
     rooms = result.metrics["zones"][0]["rooms"]
     assert rooms["fresh"]["3h"]["samples"] > 0
     assert rooms["fresh"]["3h"]["rmse"] < 0.1
     assert rooms["expired"]["3h"]["samples"] == 0
     assert rooms["expired"]["3h"]["rmse"] is None
+    observed = fit(
+        temperatures,
+        outdoor,
+        heat,
+        solar,
+        ["radiator"],
+        30,
+        room_observations=[{"fresh": (fresh, [-0.5] * n)}],
+    )
+    assert observed.ready
+    action_heat = heat.copy()
+    action_heat[observed.metrics["validation_split"] - 1 :: 14] = np.nan
+    missing_actions = fit(
+        temperatures,
+        outdoor,
+        heat,
+        solar,
+        ["radiator"],
+        30,
+        action_heat=action_heat,
+        room_observations=[{"fresh": (fresh, [-0.5] * n)}],
+    )
+    holdout = missing_actions.metrics["zones"][0]["forecasts"]
+    assert holdout["3h"]["action_samples"] > 0
+    assert holdout["overnight"]["samples"] > 0
+    assert holdout["overnight"]["action_samples"] == 0
+    assert not missing_actions.ready
+
+
+def test_provisional_coupling_is_withheld_without_overnight_evidence():
+    n = 80
+    outdoor = np.full(n, 5.0)
+    solar = np.zeros(n)
+    heat = np.zeros((n, 2))
+    heat[::3, 0] = 3
+    heat[1::4, 1] = 2
+    models = (
+        ZoneModel(0.007, 0.15, 0.2, (0, 0)),
+        ZoneModel(0.008, 0.18, 0.2, (0.06, 0)),
+    )
+    temperatures = np.empty((n, 2))
+    temperatures[0] = [21, 20]
+    storage = np.zeros(2)
+    for k in range(n - 1):
+        temperatures[k + 1], storage = advance(
+            models, temperatures[k], storage, outdoor[k], heat[k], 0
+        )
+    result = fit(temperatures, outdoor, heat, solar, ["radiator"] * 2, 30)
+    transfer = result.metrics["zones"][1]["coupling_validation"]
+    assert transfer["candidate"][0] > 0.02
+    assert transfer["windows"] == 0
+    assert not transfer["supported"]
+    assert result.models[1].coupling == (0.0, 0.0)
+
+
+def test_compressor_cycles_cannot_stand_in_for_thermostat_transitions():
+    n = 600
+    outdoor = 10 + 8 * np.sin(2 * np.pi * np.arange(n) / 48)
+    solar = np.zeros(n)
+    heat = np.where((np.arange(n) // 4) % 2, 3.0, 0.0)[:, None]
+    model = ZoneModel(0.02, 0.1, 0.65, (0.0,))
+    temperatures = np.empty((n, 1))
+    temperatures[0] = [20.0]
+    storage = np.zeros(1)
+    for k in range(n - 1):
+        temperatures[k + 1], storage = advance(
+            [model], temperatures[k], storage, outdoor[k], heat[k], 0
+        )
+    result = fit(
+        temperatures,
+        outdoor,
+        heat,
+        solar,
+        ["radiator"],
+        30,
+        action_heat=np.full_like(heat, 1.5),
+        demand_observations=(np.ones_like(heat), np.ones(n, bool), 1),
+    )
+    stats = result.metrics["zones"][0]
+    assert stats["active_episodes"] > 3 and stats["holdout_solo_episodes"] > 3
+    assert stats["thermostat_episodes"]["training"] == {"on": 0, "off": 0, "solo": 0}
+    assert not result.ready

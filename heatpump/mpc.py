@@ -225,6 +225,11 @@ def plan(
             ):
                 dhw_blocked[0] = True
         reserved |= dhw_blocked
+        tank_floor = min(8.0, dhw_current, dhw_ambient)
+        tank_ceiling = max(dhw_current, dhw_target, dhw_ambient)
+        draw_slots = np.flatnonzero(dhw_draw)
+        exhausted = dict(zip(draw_slots, range(nvar, nvar + len(draw_slots))))
+        nvar += len(draw_slots)
     c = np.zeros(nvar)
     integrality = np.zeros(nvar, dtype=int)
     lb = np.full(nvar, -np.inf)
@@ -244,15 +249,15 @@ def plan(
             :, :, None
         ]
         if flow_changes:
-            changing = np.arange(flow_end, nvar)
+            changing = np.arange(flow_end, flow_end + h)
             lb[changing], ub[changing], integrality[changing] = 0, 1, 1
             c[changing] = cycle_penalty
     if dhw is not None:
         for t in range(h):
             # An initially hotter cylinder is valid (for example after hygiene); it
             # can cool naturally, but the optimiser cannot add heat above target.
-            lb[dhw_temperature[t]] = min(8.0, dhw_current, dhw_ambient)
-            ub[dhw_temperature[t]] = max(dhw_current, dhw_target, dhw_ambient)
+            lb[dhw_temperature[t]] = tank_floor
+            ub[dhw_temperature[t]] = tank_ceiling
             lb[dhw_heat[t]] = 0
             ub[dhw_heat[t]] = dhw_kw
             lb[dhw_active[t]] = 0
@@ -262,6 +267,8 @@ def plan(
             ub[dhw_shortfall[t]] = np.inf
             lb[dhw_unmet[t]] = 0
             ub[dhw_unmet[t]] = dhw_draw[t]
+            if t in exhausted:
+                lb[exhausted[t]], ub[exhausted[t]], integrality[exhausted[t]] = 0, 1, 1
             c[dhw_heat[t]] = (
                 (max(0.001, prices[t]) if on_off else prices[t]) / dhw_cop[t] * dt
             )
@@ -464,15 +471,23 @@ def plan(
             # Reserve comfort may be violated temporarily after a draw; report and
             # price the shortfall explicitly, with terminal recovery weighted more.
             row({dhw_shortfall[t]: 1, dhw_temperature[t]: 1}, lower=dhw_minimum)
-            if dhw_draw[t] > 0:
-                # Assume the draw can precede new heat in the slot.
-                before_draw = {dhw_shortfall[t]: 1, dhw_unmet[t]: 1 / dhw_capacity}
+            if t in exhausted:
+                # Draws precede new heat within a slot. Water can go unserved
+                # only once the available tank energy is actually exhausted.
+                before_heat = {dhw_unmet[t]: 1 / dhw_capacity}
                 immediate = dhw_loss * dhw_ambient - dhw_draw[t] / dhw_capacity
                 if t:
-                    before_draw[dhw_temperature[t - 1]] = 1 - dhw_loss
+                    before_heat[dhw_temperature[t - 1]] = 1 - dhw_loss
                 else:
                     immediate += (1 - dhw_loss) * dhw_current
-                row(before_draw, lower=dhw_minimum - immediate)
+                row(before_heat, lower=tank_floor - immediate)
+                row({dhw_unmet[t]: 1, exhausted[t]: -dhw_draw[t]}, upper=0)
+                span = tank_ceiling - tank_floor
+                row(
+                    before_heat | {exhausted[t]: span},
+                    upper=tank_floor - immediate + span,
+                )
+                row(before_heat | {dhw_shortfall[t]: 1}, lower=dhw_minimum - immediate)
             # A protected-cycle temperature above target may cool naturally;
             # discretionary DHW can restart only once it has cooled to target.
             row({dhw_temperature[t]: 1, dhw_active[t]: 150.0}, upper=dhw_target + 150.0)
@@ -585,11 +600,45 @@ def plan(
         options={"time_limit": hard_budget},
     )
     peak_needed = res.status == 2 and bool(peak_demand)
+    peak_for_tank = False
     peak_limited = False
-    if peak_needed:
-        # If preheating cannot maintain the room floors, use the least peak
-        # electricity that can maintain them. Then optimise cost/comfort
-        # within that peak budget, retaining the first feasible incumbent.
+    service_constraints = (constraints,)
+    service_result = None
+    water_shortfall = None
+    if dhw is not None and peak_demand and (res.x is not None or peak_needed):
+        service = np.zeros(nvar)
+        service[dhw_shortfall] = dt
+        service[dhw_shortfall[-1]] *= max(1, terminal_weight)
+        service[dhw_unmet] = 100
+        water_shortfall = float(service @ res.x) if res.x is not None else None
+        if peak_needed or water_shortfall > 1e-7:
+            # Hold room floors hard and establish the achievable tank service
+            # before a peak-electricity budget can crowd recovery out.
+            service_result = milp(
+                service,
+                integrality=integrality,
+                bounds=Bounds(lb, ub),
+                constraints=constraints,
+                options={"time_limit": max(0.001, (deadline - monotonic()) * 0.45)},
+            )
+            if service_result.x is not None:
+                best_service = float(service @ service_result.x)
+                if peak_needed or best_service < water_shortfall - 1e-7:
+                    peak_for_tank = not peak_needed
+                    peak_needed = True
+                    peak_limited = service_result.status != 0
+                    service_constraints += (
+                        LinearConstraint(
+                            csr_matrix(service.reshape(1, -1)), ub=best_service + 1e-7
+                        ),
+                    )
+                else:
+                    service_result = None
+    if peak_needed and service_result is not None and service_result.x is None:
+        res = service_result
+    if peak_needed and (service_result is None or service_result.x is not None):
+        # Minimise peak electricity across the shared plant, then optimise
+        # cost and comfort while preserving both the rooms and tank service.
         peak_energy = np.zeros(nvar)
         if flow is None:
             peak_energy[heat_index] = (peak_fraction * dt / cops)[:, None]
@@ -597,15 +646,24 @@ def plan(
             peak_energy[flow_heat] = (peak_fraction[:, None] * dt / flow_cops)[
                 :, :, None
             ]
+        if dhw is not None:
+            peak_energy[dhw_heat] = peak_fraction * dt / dhw_cop
         res = milp(
             peak_energy,
             integrality=integrality,
             bounds=Bounds(lb, ub),
-            constraints=constraints,
+            constraints=service_constraints,
             options={"time_limit": max(0.001, (deadline - monotonic()) * 0.65)},
         )
+        if (
+            res.x is None
+            and service_result is not None
+            and service_result.x is not None
+        ):
+            res = service_result
+            peak_limited = True
         if res.x is not None:
-            peak_limited = res.status != 0
+            peak_limited |= res.status != 0
             peak_budget = LinearConstraint(
                 csr_matrix(peak_energy.reshape(1, -1)),
                 ub=float(peak_energy @ res.x) + 1e-6,
@@ -615,7 +673,7 @@ def plan(
                     c,
                     integrality=integrality,
                     bounds=Bounds(lb, ub),
-                    constraints=(constraints, peak_budget),
+                    constraints=(*service_constraints, peak_budget),
                     options={"time_limit": max(0.001, deadline - monotonic())},
                 )
                 if refined.x is not None:
@@ -783,6 +841,7 @@ def plan(
     return {
         "status": status,
         **({"peak_space_needed": True} if peak_needed else {}),
+        **({"peak_for_tank": True} if peak_for_tank else {}),
         "temperature": temp.tolist(),
         "heat": heat.tolist(),
         "demand": demand.tolist(),

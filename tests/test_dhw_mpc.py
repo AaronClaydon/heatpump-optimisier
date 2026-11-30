@@ -1,3 +1,5 @@
+from math import isclose
+
 from test_mpc import call
 
 
@@ -113,3 +115,44 @@ def test_diagnostic_infeasible_room_preserves_cylinder_reserve_when_possible():
     assert result["status"] == "absolute_minimum_unreachable"
     assert result["dhw"]["active"][0]
     assert result["dhw"]["reserve_degree_hours"] < 1e-6
+
+
+def test_emergency_peak_budget_preserves_achievable_dhw_service():
+    result = call(
+        absolute=[18],
+        low=[18],
+        space_peak_fraction=[1, 1],
+        dhw=base_dhw(current=40.05, loss=0.002),
+    )
+    assert result["status"] == "optimal"
+    assert result["peak_space_needed"]
+    assert result["heat"][0][0] > 3
+    assert result["heat"][1][0] == 0
+    assert result["dhw"]["heat"][1] > 0
+    assert result["dhw"]["reserve_degree_hours"] < 1e-6
+
+
+def test_serviceable_draw_cannot_be_rejected_to_preserve_future_reserve():
+    count = 24
+    result = call(
+        outdoor=[18] * count,
+        solar=0,
+        price=0.2,
+        cop=3,
+        low=[18],
+        high=[22],
+        absolute=[17],
+        space_peak_fraction=[1] * count,
+        dhw=base_dhw(
+            current=40,
+            target=45,
+            capacity_kwh_c=0.1,
+            kw=0.2,
+            draw_kwh=[0.2] + [0] * (count - 1),
+            blocked=[False] + [True] * (count - 1),
+            cop=[3] * count,
+        ),
+    )
+    assert result["status"] == "optimal"
+    assert result["dhw"]["unmet_draw_kwh"] == 0
+    assert isclose(result["dhw"]["predicted_temperature"][-1], 39)

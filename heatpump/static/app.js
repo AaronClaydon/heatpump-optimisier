@@ -453,10 +453,25 @@ function renderStatus() {
   const temperatureSources = (status.zones || []).flatMap((zone, index) => {
     const thermostat = status.thermostats?.[index];
     const storage = status.storage_kw_bounds?.[index];
+    const delivery = status.model?.call_delivery_kw?.[index];
+    const learnedDelivery = status.model?.call_delivery_learned?.[index];
+    const score = status.model?.metrics?.zones?.[index];
     const age = (minutes) => Number.isFinite(minutes) ? ` · ${Math.round(minutes)} min old` : "";
     return [
       [zone + " zone estimate", format(status.current?.[index], " °C", 1)],
       [zone + " thermostat reading", format(thermostat?.current, " °C", 1) + age(thermostat?.age_minutes)],
+      ...(Number.isFinite(delivery) ? [[zone + " heat delivered per call",
+        format(delivery, " kW average", 2) + (learnedDelivery
+          ? ` · ${status.model.call_delivery_samples[index]} solo-call samples`
+          : " · configured capacity pending local evidence")]] : []),
+      ...(score?.coupling_validation ? [[zone + " heat transfer",
+        score.coupling_validation.supported
+          ? `Supported by ${score.coupling_validation.windows} overnight windows`
+          : "Independent zone model until overnight transfer can be validated"]] : []),
+      ...(score?.forecasts?.overnight ? [[zone + " overnight demand forecast",
+        score.forecasts.overnight.action_independent_windows
+          ? `${format(score.forecasts.overnight.action_rmse, " °C RMSE", 2)} · ${score.forecasts.overnight.action_independent_windows} independent windows`
+          : "No independent overnight validation"]] : []),
       ...(storage?.length === 2 && storage[1] - storage[0] >= .1
         ? [[zone + " stored heat uncertainty", `${format(storage[0], "", 1)}–${format(storage[1], " kW equivalent", 1)}`]]
         : []),
@@ -468,7 +483,7 @@ function renderStatus() {
           : room.source === "delayed" ? " · lower weight" : "";
         const validation = status.model?.metrics?.zones?.[index]?.rooms?.[room.sensor]?.["3h"];
         const score = validation?.samples
-          ? ` · 3h forecast RMSE ${format(validation.rmse, " °C", 2)} over ${validation.samples} fresh endpoint pairs`
+          ? ` · 3h forecast RMSE ${format(validation.rmse, " °C", 2)} over ${validation.samples} direct readings`
           : " · no 3h room validation";
         return [room.name, value + detail + score];
       }),
@@ -482,7 +497,7 @@ function renderStatus() {
       ...Object.keys(snapshot.control_recovery?.holds || {}),
       snapshot.control_recovery?.flow?.entity,
     ].filter(Boolean).join(", ") || "None"],
-    ["Zone temperature forecast", status.model?.ready ? "Validated with observed heat" : "Learning or low confidence"],
+    ["Zone temperature forecast", status.model?.ready ? "Validated with observed heat and thermostat demand" : "Learning or low confidence"],
     ["Training completed", status.model?.trained_at],
     ["Training history", status.model?.history_source],
     ...(openingFilter ? [["Window and door filter",

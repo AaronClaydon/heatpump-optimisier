@@ -233,35 +233,37 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     tank_rows = []
     tank = settings.get("dhw", {})
     single_zone_power = [[] for _ in zones]
+    solo_call_power = [[] for _ in zones]
     flow_config = settings.get("flow", {})
     curve_samples = []
     previous_feed = None
     stable_feed_samples = 0
     offset_samples = {}
     all_pairs = []
-    room_observations = [
-        {room["sensor"]: [] for room in zone["rooms"]} for zone in zones
-    ]
+    temperature_entities = {
+        entity
+        for zone in zones
+        for entity in (
+            zone.get("climate"),
+            zone.get("thermostat_temperature_sensor"),
+            *(room["sensor"] for room in zone["rooms"]),
+        )
+        if entity
+    }
+    temperature_states = []
     for index, (snapshot, locally_sampled) in enumerate(measurements):
         at = start + index * sample
         interval = index // substeps
         affected = interval < len(vented) and vented[interval]
         # This is a discrete setting, which ESPHome typically sends on change.
         flow_mode = snapshot.get(flow_config.get("mode_entity"), {}).get("state", "")
-        temperatures, room_readings, _, _ = zone_temperatures(
-            snapshot, settings, at, live=locally_sampled
+        temperatures, room_readings, _, _ = zone_temperatures(snapshot, settings, at)
+        temperature_states.append(
+            {
+                entity: snapshot[entity]
+                for entity in temperature_entities & snapshot.keys()
+            }
         )
-        if index % substeps == 0:
-            for series, rooms in zip(room_observations, room_readings):
-                for room in rooms:
-                    # Require a recent Recorder state update at each endpoint.
-                    # Repeated polls of the same old value add no new evidence.
-                    updated = state_time(snapshot.get(room["sensor"], {}))
-                    direct = room["measured"]
-                    fresh = updated is not None and timedelta() <= at - updated < sample
-                    series[room["sensor"]].append(
-                        direct if direct is not None and fresh else np.nan
-                    )
         all_pairs.append(
             [
                 (room["sensor"], room["pair"])
@@ -360,19 +362,39 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         for entity, pair in all_pairs[first + index]:
             offset_samples.setdefault(entity, {}).setdefault(pair["at"], pair["offset"])
         active = [i for i, value in enumerate(demands) if value]
-        if (
-            not vented[index // substeps]
-            and mode == "space"
-            and None not in demands
-            and len(active) == 1
-            and thermal is not None
-            and thermal > 0.15
-        ):
-            single_zone_power[active[0]].append(thermal)
+        if not vented[index // substeps] and None not in demands and len(active) == 1:
+            if mode in ("idle", "defrost"):
+                solo_call_power[active[0]].append(0.0)
+            elif mode == "space" and thermal is not None and thermal >= 0:
+                solo_call_power[active[0]].append(thermal)
+                if thermal > 0.15:
+                    single_zone_power[active[0]].append(thermal)
 
     shares = [
         median(power) if len(power) >= 6 else zone.get("kw", 3)
         for power, zone in zip(single_zone_power, zones)
+    ]
+    delivery_learned = [
+        len(power) >= 6 and len(running) >= 3
+        for power, running in zip(solo_call_power, single_zone_power)
+    ]
+    delivery = [
+        min(zone.get("kw", 3), sum(power) / len(power))
+        if learned
+        else zone.get("kw", 3)
+        for zone, power, learned in zip(zones, solo_call_power, delivery_learned)
+    ]
+    plant_kw = settings.get("plant_kw", 5)
+    scale = plant_kw / max(plant_kw, sum(delivery))
+    # Forecast available space heat from demand. An observed DHW/hygiene
+    # interval is an external plant reservation, as it is in the optimiser.
+    action_heat = [
+        [0.0] * len(zones)
+        if mode in ("dhw", "hygiene")
+        else [kw * scale if active else 0.0 for kw, active in zip(delivery, demands)]
+        if mode in ("space", "idle", "defrost") and None not in demands
+        else [np.nan] * len(zones)
+        for _, _, demands, mode, _, _ in rows
     ]
     heat = [
         zone_heat_input(mode, thermal, demands, shares, thermal_limit)
@@ -382,26 +404,83 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
     temps = np.asarray([row[0] for row in rows[::substeps]], dtype=float)
     outdoor = np.asarray([row[1] for row in rows[::substeps]], dtype=float)
     solar = np.asarray([row[5] for row in rows[::substeps]], dtype=float)
-    aggregate = []
-    for index in range(0, len(heat) - 1, substeps):
-        readings = np.asarray(heat[index : index + substeps])
-        valid = readings[np.isfinite(readings).all(axis=1)]
-        aggregate.append(
-            np.mean(valid, axis=0)
-            if not vented[index // substeps] and len(valid) >= ceil(0.8 * substeps)
-            else np.full(len(zones), np.nan)
+
+    def aggregate(samples):
+        out = []
+        for index in range(0, len(samples) - 1, substeps):
+            readings = np.asarray(samples[index : index + substeps])
+            valid = readings[np.isfinite(readings).all(axis=1)]
+            out.append(
+                np.mean(valid, axis=0)
+                if not vented[index // substeps] and len(valid) >= ceil(0.8 * substeps)
+                else np.full(len(zones), np.nan)
+            )
+        return np.asarray(out + [np.full(len(zones), np.nan)])
+
+    # Preserve each direct reading's own timestamp, including packets
+    # between two modelling boundaries. Polling the same reading adds no data.
+    room_sensors = {room["sensor"] for zone in zones for room in zone["rooms"]}
+    room_events = {entity: {} for entity in room_sensors}
+
+    def collect(entity, state, observed_at):
+        seen = state_time(state)
+        value = sensor_temperature(state)
+        if seen is not None and fit_start <= seen <= observed_at and value is not None:
+            room_events[entity][(seen - fit_start) / step] = value
+
+    recorder_end = local_snapshots[0][0] if local_snapshots else now
+    for entity in room_sensors:
+        for state in history.get(entity, ()):
+            collect(entity, state, recorder_end)
+    for at, snapshot in local_snapshots:
+        for entity in room_sensors & snapshot.keys():
+            collect(entity, snapshot[entity], min(at, now))
+
+    learned_offsets = {
+        entity: median(samples.values())
+        for entity, samples in offset_samples.items()
+        if len(samples) >= 6
+    }
+    anchors = {}
+    room_offsets = {entity: [] for entity in room_sensors}
+    for index, snapshot in enumerate(temperature_states[first:]):
+        _, fused, _, anchors = zone_temperatures(
+            snapshot,
+            settings,
+            fit_start + index * sample,
+            learned=learned_offsets,
+            anchors=anchors,
         )
-    aggregate.append(np.full(len(zones), np.nan))
+        if index % substeps == 0:
+            for room in (room for zone_rooms in fused for room in zone_rooms):
+                room_offsets[room["sensor"]].append(room["offset"])
     fitted = fit(
         temps,
         outdoor,
-        np.asarray(aggregate),
+        aggregate(heat),
         solar,
         [zone["kind"] for zone in zones],
         minutes,
+        action_heat=aggregate(action_heat),
+        demand_observations=(
+            [
+                demands
+                if mode != "unknown" and not vented[index // substeps]
+                else [np.nan] * len(zones)
+                for index, (_, _, demands, mode, _, _) in enumerate(rows[:-1])
+            ],
+            [mode in ("idle", "space") for _, _, _, mode, _, _ in rows[:-1]],
+            substeps,
+        ),
         room_observations=[
-            {sensor: values[first // substeps :] for sensor, values in series.items()}
-            for series in room_observations
+            {
+                room["sensor"]: (
+                    sorted(room_events[room["sensor"]].items()),
+                    room_offsets[room["sensor"]],
+                )
+                for room in zone["rooms"]
+            }
+            for zone in zones
         ],
     )
     storage_bounds = [[0.0, thermal_limit] for _ in zones]
@@ -415,22 +494,26 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
                 storage_bounds, per_sample_retention, heat_sample
             )
         ]
+    ready = bool(fitted.ready and all(delivery_learned))
     result = {
         "models": [asdict(model) for model in fitted.models],
         "storage": [sum(bounds) / 2 for bounds in storage_bounds],
         "storage_kw_bounds": storage_bounds,
         "heat_allocation_kw": shares,
+        "call_delivery_kw": delivery,
+        "call_delivery_samples": [len(power) for power in solo_call_power],
+        "call_delivery_learned": delivery_learned,
         "observed_weather_curve": observed_weather_curve(curve_samples),
         "metrics": fitted.metrics,
-        "ready": bool(fitted.ready),
-        "control_ready": bool(fitted.ready)
+        "ready": ready,
+        "control_ready": ready
         and all(
             zone.get("control", {}).get("actuator") == "heatmiser_hold"
             for zone in zones
         ),
         "control_reason": (
             "The thermal model passes validation. Switch to Automatic to use configured actuators."
-            if fitted.ready
+            if ready
             else "Waiting for a thermal model that passes validation."
         ),
         "trained_at": now.isoformat(),
@@ -440,11 +523,7 @@ def fit_history(history, start, now, settings, *, local_snapshots=()):
         ],
         "samples": len(temps),
         "history_start": fit_start.isoformat(),
-        "room_offsets": {
-            entity: median(samples.values())
-            for entity, samples in offset_samples.items()
-            if len(samples) >= 6
-        },
+        "room_offsets": learned_offsets,
     }
     if tank.get("enabled"):
         result["dhw"] = learn_cylinder(
@@ -715,7 +794,7 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
         zone_kw = [
             min(limit, measured)
             for limit, measured in zip(
-                zone_kw, trained.get("heat_allocation_kw", zone_kw)
+                zone_kw, trained.get("call_delivery_kw", zone_kw)
             )
         ]
     flow_config = settings.get("flow", {})
@@ -803,6 +882,11 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
             solution.get("peak_space_needed")
             and reference_plan["status"] in valid
             and not reference_plan.get("peak_space_needed")
+            and all(
+                reference_plan.get("dhw", {}).get(metric, 0)
+                <= solution.get("dhw", {}).get(metric, 0) + 1e-6
+                for metric in ("reserve_degree_hours", "unmet_draw_kwh")
+            )
         )
         if reference_avoids_peak or (
             solution["status"] not in valid
@@ -932,6 +1016,8 @@ def make_plan(client, states, settings, trained, observed, now, *, flow_owner=No
             ):
                 if solution["status"] == "absolute_minimum_unreachable":
                     peak_note = "The diagnostic tests peak heating because the forecast cannot hold the room minimums."
+                elif solution.get("peak_for_tank"):
+                    peak_note = "Peak space heating lets the shared heat pump preserve the cylinder reserve."
                 elif solution.get("peak_space_needed"):
                     peak_note = "Peak space heating is needed to hold the absolute room minimums."
                 else:

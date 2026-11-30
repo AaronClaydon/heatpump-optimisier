@@ -94,8 +94,41 @@ def training_split(rows, step_minutes):
     return min(max(2, rows - holdout), rows - 1)
 
 
+def demand_episode_counts(demands, available, start, end, zone, minimum_samples):
+    """Count observed relay transitions, independent of compressor cycling."""
+    counts = {"on": 0, "off": 0, "solo": 0}
+    own = demands[:, zone]
+    cursor = max(1, start)
+    while cursor < end:
+        status = own[cursor]
+        if not np.isfinite(status * own[cursor - 1]) or status == own[cursor - 1]:
+            cursor += 1
+            continue
+        stop = cursor + 1
+        while stop < end and own[stop] == status:
+            stop += 1
+        if stop - cursor >= minimum_samples:
+            counts["on" if status else "off"] += 1
+            if status:
+                calls = demands[cursor:stop]
+                solo = available[cursor:stop] & (calls.sum(axis=1) == 1)
+                if np.count_nonzero(solo) >= minimum_samples:
+                    counts["solo"] += 1
+        cursor = stop
+    return counts
+
+
 def fit(
-    temperatures, outdoor, heat, solar, kinds, step_minutes, *, room_observations=None
+    temperatures,
+    outdoor,
+    heat,
+    solar,
+    kinds,
+    step_minutes,
+    *,
+    action_heat=None,
+    demand_observations=None,
+    room_observations=None,
 ) -> FitResult:
     """Fit bounded models; rows are chronological interval starts.
 
@@ -109,12 +142,34 @@ def fit(
     rows, zones = t.shape
     if o.shape != (rows,) or sun.shape != (rows,) or q.shape != t.shape:
         raise ValueError("outdoor/solar must be (n,), heat must match temperatures")
+    commanded = q if action_heat is None else np.asarray(action_heat, dtype=float)
+    if commanded.shape != t.shape:
+        raise ValueError("action_heat must match temperatures")
+    if demand_observations is not None:
+        relay, available, substeps = demand_observations
+        relay, available = (
+            np.asarray(relay, dtype=float),
+            np.asarray(available, dtype=bool),
+        )
+        if relay.shape == (0,):
+            relay = relay.reshape(0, zones)
+        if (
+            relay.ndim != 2
+            or relay.shape[1] != zones
+            or available.shape != (len(relay),)
+            or substeps < 1
+            or len(relay) < (rows - 1) * substeps
+        ):
+            raise ValueError(
+                "demand observations must contain one relay sample per zone"
+            )
     if len(kinds) != zones or step_minutes <= 0:
         raise ValueError("one emitter kind per zone and positive step_minutes required")
     # Hold out the final 20%, growing to at least one day when data allows.
     split = training_split(rows, step_minutes)
     full_holdout = rows - split >= 24 * 60 // step_minutes
-    models, storage = [], []
+    models, independent_models = [], []
+    independent_train_errors = []
     per_zone = []
     dt_scale = step_minutes / 30.0
     for i in range(zones):
@@ -134,7 +189,7 @@ def fit(
             + [0.08 * dt_scale] * zones
             + [0.8 * dt_scale, 0.08 * dt_scale]
         )
-        best = None
+        best = independent_best = None
         for retention in retention_grid:
             rows_x, ys = [], []
             state = 0.0
@@ -187,13 +242,29 @@ def fit(
                 # Background gains can make a partial day look loss-free.
                 # Keep a conservative positive loss until it can be validated.
                 minimum[0] = default_loss * 0.15
-            beta = _bound_passive_coefficients(
-                minimum + _bounded_fit(fit_x, fit_y - fit_x @ minimum, upper - minimum),
-                zones,
-            )
-            err = float(np.mean((x @ beta - y) ** 2))
-            if best is None or err < best[0]:
-                best = (err, retention, beta, len(ys))
+
+            def candidate(design):
+                beta = _bound_passive_coefficients(
+                    minimum
+                    + _bounded_fit(design, fit_y - design @ minimum, upper - minimum),
+                    zones,
+                )
+                return (
+                    float(np.mean((x @ beta - y) ** 2)),
+                    retention,
+                    beta,
+                    len(ys),
+                )
+
+            current = candidate(fit_x)
+            if best is None or current[0] < best[0]:
+                best = current
+            if zones > 1:
+                uncoupled = fit_x.copy()
+                uncoupled[:, 1 : 1 + zones] = 0
+                current = candidate(uncoupled)
+                if independent_best is None or current[0] < independent_best[0]:
+                    independent_best = current
         if best is None:
             # Conservative 30-minute response priors, duration-scaled for the
             # requested sample interval; these are shadow-plan fallbacks only.
@@ -232,12 +303,21 @@ def fit(
                 }
             )
         models.append(model)
-        # Current state is the last observed command propagated through valid history.
-        state = 0.0
-        for k in range(rows - 1):
-            if np.isfinite(q[k, i]):
-                state = model.retention * state + (1 - model.retention) * q[k, i]
-        storage.append(float(state))
+        if independent_best:
+            err, ret, b, _ = independent_best
+            independent_models.append(
+                ZoneModel(
+                    float(b[0]),
+                    float(b[1 + zones]),
+                    float(ret),
+                    (0.0,) * zones,
+                    float(b[-1]),
+                )
+            )
+            independent_train_errors.append(float(np.sqrt(err)))
+        else:
+            independent_models.append(model)
+            independent_train_errors.append(per_zone[i]["train_rmse"])
 
     # Rolling-origin evaluation: every forecast begins from an observed tail
     # temperature, but uses only known held-out inputs after that origin.
@@ -247,14 +327,81 @@ def fit(
         "6h": max(1, int(np.ceil(360 / step_minutes))),
         "overnight": max(1, int(np.ceil(8 * 60 / step_minutes))),
     }
-    state_history = np.zeros((rows, zones), dtype=float)
-    for k in range(rows - 1):
-        for z, m in enumerate(models):
-            if np.isfinite(q[k, z]):
-                state_history[k + 1, z] = (
-                    m.retention * state_history[k, z] + (1 - m.retention) * q[k, z]
-                )
+
+    def emitter_history(selected):
+        states = np.zeros((rows, zones), dtype=float)
+        retention = np.array([m.retention for m in selected])
+        for k in range(rows - 1):
+            known_heat = np.where(np.isfinite(q[k]), q[k], 0.0)
+            states[k + 1] = retention * states[k] + (1 - retention) * known_heat
+        return states
+
+    state_history = emitter_history(models)
+
+    def forecast_path(selected, inputs, origin, end, initial_storage=None):
+        if not (
+            np.isfinite(t[origin : end + 1]).all()
+            and np.isfinite(o[origin:end]).all()
+            and np.isfinite(sun[origin:end]).all()
+            and np.isfinite(inputs[origin:end]).all()
+        ):
+            return None
+        path = [t[origin]]
+        state = state_history[origin] if initial_storage is None else initial_storage
+        for k in range(origin, end):
+            pred, state = advance(selected, path[-1], state, o[k], inputs[k], sun[k])
+            path.append(pred)
+        return np.asarray(path)
+
+    # Select cross-zone coupling using separate, non-overlapping overnight
+    # forecasts from the first half of the holdout. Verify the resulting
+    # model on the remaining holdout before using it for live control.
+    validation_start = max(0, split - 1)
+    if zones > 1:
+        screening_end = validation_start + (rows - validation_start) // 2
+        length = forecast_steps["overnight"]
+        candidates = tuple(models)
+        independent_history = emitter_history(independent_models)
+        screening_origins = range(validation_start, screening_end - length, length)
+        if len(screening_origins) >= 3:
+            validation_start = screening_end
+        for i, model in enumerate(candidates):
+            no_transfer = list(candidates)
+            no_transfer[i] = independent_models[i]
+            full_errors, independent_errors, persistence_errors = [], [], []
+            for origin in screening_origins:
+                end = origin + length
+                forecast = forecast_path(candidates, commanded, origin, end)
+                initial = state_history[origin].copy()
+                initial[i] = independent_history[origin, i]
+                without = forecast_path(no_transfer, commanded, origin, end, initial)
+                if (
+                    forecast is None
+                    or np.max(np.abs(forecast[:, i] - without[:, i])) < 0.1
+                ):
+                    continue
+                full_errors.append(forecast[-1, i] - t[end, i])
+                independent_errors.append(without[-1, i] - t[end, i])
+                persistence_errors.append(t[origin, i] - t[end, i])
+            supported = bool(
+                len(full_errors) >= 3
+                and _rmse(full_errors)
+                < min(_rmse(independent_errors), _rmse(persistence_errors))
+            )
+            per_zone[i]["coupling_validation"] = {
+                "candidate": list(model.coupling),
+                "windows": len(full_errors),
+                "rmse_with_transfer": _rmse(full_errors),
+                "rmse_without_transfer": _rmse(independent_errors),
+                "supported": supported,
+            }
+            if not supported:
+                models[i] = independent_models[i]
+                per_zone[i]["train_rmse"] = independent_train_errors[i]
+        state_history = emitter_history(models)
+
     validation_counts = []
+    rooms_validated = True
     for i, model in enumerate(models):
         forecasts = {}
         room_series = room_observations[i] if room_observations is not None else {}
@@ -271,24 +418,26 @@ def fit(
         for label, length in forecast_steps.items():
             entries = []
             persistence_errors = []
+            action_errors = []
+            action_persistence = []
+            action_independent = 0
+            next_action_origin = validation_start
             solo_forecast_errors = []
             solo_without_heat_errors = []
-            room_errors = {sensor: [] for sensor in room_series}
-            for origin in range(max(0, split - 1), rows - length):
-                if not np.isfinite(t[origin]).all():
+            for origin in range(validation_start, rows - length):
+                end = origin + length
+                action = forecast_path(models, commanded, origin, end)
+                if action is not None:
+                    action_errors.append(action[-1, i] - t[end, i])
+                    action_persistence.append(t[origin, i] - t[end, i])
+                    if origin >= next_action_origin:
+                        action_independent += 1
+                        next_action_origin = end
+                observed = forecast_path(models, q, origin, end)
+                if observed is None:
                     continue
-                pred = t[origin].copy()
-                states = state_history[origin].copy()
-                qvals = q[origin : origin + length]
-                if (
-                    not np.isfinite(o[origin : origin + length]).all()
-                    or not np.isfinite(sun[origin : origin + length]).all()
-                    or not np.isfinite(qvals).all()
-                    or not np.isfinite(t[origin + 1 : origin + length + 1]).all()
-                ):
-                    continue
-                for k in range(origin, origin + length):
-                    pred, states = advance(models, pred, states, o[k], q[k], sun[k])
+                pred = observed[-1]
+                qvals = q[origin:end]
                 err = float(pred[i] - t[origin + length, i])
                 active = bool(np.mean(qvals[:, i]) > 0.1)
                 entries.append((err, active))
@@ -311,16 +460,34 @@ def fit(
                         solo_without_heat_errors.append(
                             unheated[i] - t[origin + length, i]
                         )
-                for sensor, readings in room_series.items():
-                    first, last = readings[origin], readings[origin + length]
-                    if np.isfinite(first) and np.isfinite(last):
-                        # The planner translates zone changes using the room offset at origin.
-                        room_errors[sensor].append(
-                            float(first + pred[i] - t[origin, i] - last)
-                        )
-            for sensor, errors in room_errors.items():
+            for sensor, (readings, offsets) in room_series.items():
+                errors = []
+                independent = 0
+                next_origin = validation_start
+                for at, measured in readings:
+                    origin = int(np.floor(at - length))
+                    end = int(np.ceil(at))
+                    if origin < validation_start or end >= rows:
+                        continue
+                    offset = offsets[origin]
+                    if offset is None:
+                        continue
+                    path = forecast_path(models, commanded, origin, end)
+                    if path is None:
+                        continue
+                    # Apply the same causal room offset as the live plan.
+                    predicted = np.interp(at, np.arange(origin, end + 1), path[:, i])
+                    error = predicted + offset - measured
+                    if not np.isfinite(error):
+                        continue
+                    errors.append(float(error))
+                    if origin >= next_origin:
+                        independent += 1
+                        next_origin = end
                 room_scores[sensor][label] = {
                     "samples": len(errors),
+                    "observations": sum(at >= validation_start for at, _ in readings),
+                    "independent_windows": independent,
                     "rmse": _rmse(errors),
                     "max_error": max(map(abs, errors), default=None),
                     "bias": float(np.mean(errors)) if errors else None,
@@ -341,11 +508,21 @@ def fit(
                 "solo_rmse": _rmse(solo_forecast_errors),
                 "solo_without_heat_rmse": _rmse(solo_without_heat_errors),
                 "persistence_rmse": _rmse(persistence_errors),
+                "action_samples": len(action_errors),
+                "action_independent_windows": action_independent,
+                "action_rmse": _rmse(action_errors),
+                "action_persistence_rmse": _rmse(action_persistence),
                 "heating_rmse": subset_rmse(True),
                 "cooling_rmse": subset_rmse(False),
             }
         per_zone[i]["forecasts"] = forecasts
         per_zone[i]["rooms"] = room_scores
+        rooms_validated &= all(
+            scores["3h"]["independent_windows"] >= 3
+            and scores["3h"]["rmse"] <= 1.0
+            and scores["3h"]["bias"] <= 0.5
+            for scores in room_scores.values()
+        )
         per_zone[i]["holdout_solo_episodes"] = len(heldout_solo_runs)
         per_zone[i]["holdout_heating_episodes"] = len(validated_runs[True])
         per_zone[i]["holdout_idle_episodes"] = len(validated_runs[False])
@@ -433,7 +610,26 @@ def fit(
         )
         scores = per_zone[i]
         scores.update(solo_episodes=solo_runs, solo_heat_response_3h_c=effect)
+        if demand_observations is not None:
+            minimum_samples = max(1, int(np.ceil(30 * substeps / step_minutes)))
+            training_relays = demand_episode_counts(
+                relay, available, 0, max(0, split - 1) * substeps, i, minimum_samples
+            )
+            holdout_relays = demand_episode_counts(
+                relay,
+                available,
+                validation_start * substeps,
+                min(len(relay), (rows - 1) * substeps),
+                i,
+                minimum_samples,
+            )
+            scores["thermostat_episodes"] = {
+                "training": training_relays,
+                "holdout": holdout_relays,
+            }
+            informative &= min(*training_relays.values(), *holdout_relays.values()) >= 3
         forecast = scores["forecasts"]["3h"]
+        overnight = scores["forecasts"]["overnight"]
         solo_score = scores["forecasts"]["1h"]
         informative &= (
             solo_score["solo_rmse"] is not None
@@ -446,6 +642,10 @@ def fit(
             and scores["holdout_idle_episodes"] >= 3
             and forecast["rmse"] is not None
             and forecast["rmse"] < forecast["persistence_rmse"]
+            and forecast["action_samples"] >= 3
+            and forecast["action_rmse"] < forecast["action_persistence_rmse"]
+            and overnight["action_independent_windows"] >= 3
+            and overnight["action_rmse"] <= 1.5
             and all(
                 v is not None and v <= 1.5
                 for v in (
@@ -467,13 +667,14 @@ def fit(
         and full_holdout
         and coverage >= 0.8
         and informative
+        and rooms_validated
         and val_rmse is not None
         and val_rmse <= 1.5
         and validation_steps >= required_validation
     )
     return FitResult(
         tuple(models),
-        tuple(storage),
+        tuple(state_history[-1]) if rows else tuple(0.0 for _ in models),
         {
             "samples": int(samples),
             "coverage": coverage,

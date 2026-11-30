@@ -178,8 +178,9 @@ class Runtime:
         ]
         return json.dumps(
             [
-                "thermal-validation-v6",
+                "thermal-validation-v7",
                 settings.get("step_minutes", 30),
+                settings.get("plant_kw", 5),
                 settings.get("room_fresh_minutes", 20),
                 settings.get("stale_minutes", 180),
                 settings.get("history_days", DEFAULT_HISTORY_DAYS),
